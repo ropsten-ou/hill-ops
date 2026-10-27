@@ -119,8 +119,10 @@ def test_an_app_runs_above_the_strip_with_settings_commands_and_questions(sessio
     tmux("send-keys", "-t", app, "open", "Enter")
     until(lambda: panes()[1][1:] == ["10", "1"], "the strip grown to a third, and focused")
     until(lambda: "Preview" in tmux("capture-pane", "-p", "-t", strip), "the settings")
-    # Under them, Claude: the tip line, which says Claude can't start in tests, and the line for commands and Claude.
-    until(lambda: "can't start" in tmux("capture-pane", "-p", "-t", strip), "the tip line")
+    # Beside them, 100 columns being enough, Claude: the tip line, which says Claude can't start in tests,
+    # and the line for commands and Claude.
+    until(lambda: "Claude needs" in tmux("capture-pane", "-p", "-t", strip), "the tip line")
+    assert all(line.endswith("│") for line in tmux("capture-pane", "-p", "-t", strip).splitlines()[1:4])  # the border
     assert "ask Claude, or : for fake's commands" in tmux("capture-pane", "-p", "-t", strip)
 
     tmux("send-keys", "-t", strip, "Enter")  # Preview: on -> off
@@ -230,6 +232,18 @@ def test_an_app_runs_programs_beside_it_with_the_strip_under_them(session, state
     terminal.resize(140, 40)  # the widths follow the window
     until(lambda: panes()[app][2] == 35 and panes()[claude][2] == 42, "the widths again")
 
+    # The panel, 104 columns now: Claude beside the settings, its border under the Claude pane's.
+    tmux("send-keys", "-t", app, "open", "Enter")
+    border = panes()[claude][0] - 1 - panes()[strip][0]
+
+    def border_column():
+        lines = tmux("capture-pane", "-p", "-t", strip).splitlines()[1:4]
+        return len(lines) == 3 and all(len(line) > border and line[border] == "│" for line in lines)
+
+    until(border_column, "the panel's border under the Claude pane's")
+    tmux("send-keys", "-t", strip, "Escape")
+    until(lambda: panes()[strip][3] == 1 and panes()[view][4] == 1, "the strip back again, the focus beside the app")
+
     tmux("send-keys", "-t", app, "over", "Enter")
     editor = until(lambda: next((p for p in panes(3) or {} if p not in side), None), "the editor over the side panes")
     until(lambda: (panes().get(editor) or ())[:2] == (36, 0) and panes()[editor][4] == 1, "the editor in place, focused")
@@ -269,7 +283,7 @@ def test_dragging_a_border_sets_the_width_snapped_to_its_steps(session, state_ho
         time.sleep(0.05)
     os.write(terminal.fd, b"\x1b[<0;37;10m")
     prefs = Path(env["HILL_CONFIG_HOME"]) / "settings.json"
-    until(lambda: prefs.exists() and json.loads(prefs.read_text()) == {"layout": {"app": "35%"}}, "the width saved")
+    until(lambda: prefs.exists() and json.loads(prefs.read_text()) == {"open_at_start": False, "layout": {"app": "35%"}}, "the width saved")
     until(lambda: widths()[app] == "35", "the width snapped to 35%")
     tmux("send-keys", "-t", app, "quit", "Enter")
     assert terminal.wait() == 3

@@ -129,7 +129,6 @@ def test_only_the_last_few_ended_instances_are_kept(quiet_tmux):
 
 def test_each_instance_keeps_its_own_layout(tmp_path, monkeypatch):
     shared = tmp_path / "hill" / "settings.json"  # HILL_CONFIG_HOME's
-    shared.parent.mkdir()
     shared.write_text(json.dumps({"layout": {"app": "40%"}, "tips": "off"}))
 
     def prefs(name):

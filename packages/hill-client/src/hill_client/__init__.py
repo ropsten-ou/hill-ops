@@ -31,27 +31,45 @@ SOCKET = "HILL_SOCKET"
 program started inside hill-ops."""
 
 
-def take_focus(pane: str | None = None) -> bool:
+def take_focus(pane: str | None = None, when: float | None = None) -> bool:
     """Give the focus in hill-ops's window to `pane`, the tmux pane this program
     runs in unless another is named, as a click on it would: for a program
     whose focus follows the mouse. Not while hill-ops's strip keeps the focus,
     which it does until you're done with the help, the command line or a
-    question there; the panel lets it go. Whether `pane` has the focus now;
-    False outside tmux."""
+    question there; the panel lets it go. `when` is the `time.monotonic()`
+    of the mouse move it's for, now unless given: not if a move made later
+    took the focus elsewhere, since the mouse has left by then, so a move
+    handled late, behind a busy program, never takes it back. Whether
+    `pane` has the focus now; False outside tmux."""
+    return _take(pane, when)[0]
+
+
+def _take(pane: str | None, when: float | None) -> tuple[bool, bool]:
+    """take_focus(): whether `pane` has the focus now, and whether a move
+    made later than `when` took it elsewhere."""
     pane = pane or os.environ.get("TMUX_PANE")
     if not pane or not os.environ.get("TMUX"):
-        return False
+        return False, False
+    made = int(1000 * (time.monotonic() if when is None else when))
     # One call: ":" is the active pane of the window, @hill-strip the
-    # strip's, and @hill-keep 0 while the strip lets the focus go.
+    # strip's, @hill-keep 0 while the strip lets the focus go, and
+    # @hill-mouse-at when the move that took the focus last was made (ms,
+    # time.monotonic(), the same clock for every program on the machine).
+    last = "#{?@hill-mouse-at,#{@hill-mouse-at},0}"
     try:
         done = subprocess.run(
-            ["tmux", "if", "-F", "-t", ":", "#{||:#{!=:#{pane_id},#{@hill-strip}},#{==:#{@hill-keep},0}}",
-             f"select-pane -t {pane}", ";", "display", "-p", "-t", ":", "#{pane_id}"],
+            ["tmux", "if", "-F", "-t", ":",
+             f"#{{&&:#{{e|<:{last},{made}}},#{{||:#{{!=:#{{pane_id}},#{{@hill-strip}}}},#{{==:#{{@hill-keep}},0}}}}}}",
+             f"select-pane -t {pane} ; set -g @hill-mouse-at {made}",
+             ";", "display", "-p", "-t", ":", f"#{{pane_id}} {last}"],
             capture_output=True, text=True, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        return False
-    return done.stdout.strip() == pane
+        return False, False
+    active, _, at = done.stdout.strip().partition(" ")
+    if active == pane:
+        return True, False
+    return False, at.isdigit() and int(at) >= made
 
 
 def copy(text: str) -> bool:
@@ -107,6 +125,9 @@ class Hover:
         """Where it rests; None until it's seen."""
         self.refused = 0.0
         """When hill-ops last said no to taking the focus."""
+        self.beaten = False
+        """Whether take_focus() last said no for a move made before one
+        that took the focus elsewhere: a move handled late."""
 
     def moved(self, at: tuple[int, int], part: object, focused: bool) -> bool:
         """The mouse moved to `at`, (x, y) such as a Textual event's
@@ -133,15 +154,18 @@ class Hover:
             self.resting = True
             self.rest = self.seen if self.part is not None else None
 
-    def take_focus(self) -> bool:
-        """Take hill-ops's focus for the pane this program runs in (see
-        `take_focus`); hill-ops says no while its strip keeps the focus, and
-        isn't asked again for a moment."""
+    def take_focus(self, when: float | None = None) -> bool:
+        """Take hill-ops's focus for the pane this program runs in, for the
+        move made at `when` (see `take_focus`); hill-ops says no while its
+        strip keeps the focus, and isn't asked again for a moment. A no for
+        a move handled late doesn't wait: the next may be newer."""
         if time.monotonic() - self.refused < self.RETRY:
             return False
-        if take_focus():
+        taken, self.beaten = _take(None, when)
+        if taken:
             return True
-        self.refused = time.monotonic()
+        if not self.beaten:
+            self.refused = time.monotonic()
         return False
 
 
@@ -150,14 +174,17 @@ def line(method: str, **params: Any) -> bytes:
     return (json.dumps({"jsonrpc": "2.0", "method": method, "params": params}) + "\n").encode()
 
 
-async def connect(path: str, wait: float = 5.0) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+async def connect(
+    path: str, wait: float = 5.0, limit: int = 2**16,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Open the channel, retrying every 50 ms for up to `wait` seconds while
-    hill-ops's strip starts."""
+    hill-ops's strip starts. `limit` is the longest line the reader takes
+    (asyncio's default): `readline()` raises ValueError past it."""
     loop = asyncio.get_running_loop()
     give_up = loop.time() + wait
     while True:
         try:
-            return await asyncio.open_unix_connection(path)
+            return await asyncio.open_unix_connection(path, limit=limit)
         except (FileNotFoundError, ConnectionRefusedError):
             if loop.time() >= give_up:
                 raise

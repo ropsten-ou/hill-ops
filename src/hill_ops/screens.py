@@ -276,8 +276,8 @@ class Talk:
 
 
 class PanelScreen(SettingsScreen):
-    """The strip's panel: the settings of every known app, with Claude under
-    them. The tip line holds Claude's tip, and a click on it, or Alt-c
+    """The strip's panel: the settings of every known app, with Claude beside
+    them, on the right, or under them in a narrow strip. The tip line holds Claude's tip, and a click on it, or Alt-c
     (app.claude), asks for another; a click on its offer takes it. Under it
     is one line for the app's commands and for Claude, and above it your
     latest question and Claude's answer. On the line, words search: what
@@ -287,8 +287,11 @@ class PanelScreen(SettingsScreen):
     Tab completes the highlighted one (and, after a command's name, its
     argument's choices), ↑↓ pick one, and Ret runs the line. Anything else
     Ret asks Claude, and on an empty line it takes what Claude said last
-    offers. ↓ from the last row of settings goes to the line, ↑ back; PgUp
-    PgDn scroll the answer; Esc closes.
+    offers. ↓ from the last row of settings goes to the line, ↑ back (past
+    the tab row, when it's below them; ↑ from the first row goes to it when
+    it's above, and there ←→ switch tab); beside them, → from a row's last
+    tile, or in a Listing, goes to the line too, and ← at its start back;
+    PgUp PgDn scroll the answer; Esc closes.
 
     `talk` is shared with whoever fills it: call `show_talk()` or
     `show_tip()` once it has changed. `ask(text)` hears each question,
@@ -296,7 +299,9 @@ class PanelScreen(SettingsScreen):
     its ":". `commands` are the app's, [name, args, what it does, choices
     for its first argument (optional)]. `index` is what the line searches,
     and `go(found)` hears each match taken. `ask_first` opens with the focus
-    on the line, with `text` typed."""
+    on the line, with `text` typed. `split(width)` is how wide Claude's
+    side of a panel `width` wide is, beside the settings (see `split_again`),
+    and `dragged(columns, width)` hears a drag of the border between them."""
 
     DEFAULT_CSS = """
     PanelScreen #talk { height: auto; padding: 0 1; background: $surface; }
@@ -307,6 +312,7 @@ class PanelScreen(SettingsScreen):
     PanelScreen.-searching #talk { display: none; }
     PanelScreen.-searching #matches { display: block; }
     PanelScreen #line { background: $panel; }
+    PanelScreen.-beside #talk, PanelScreen.-beside #matches { height: 1fr; }
     """ + LINE_CSS
     BINDINGS = [
         Binding("up", "up", priority=True),
@@ -332,8 +338,12 @@ class PanelScreen(SettingsScreen):
         text: str = "",
         index: list[Found] | None = None,
         go: Callable[[Found], None] | None = None,
+        split: Callable[[int], int | None] | None = None,
+        dragged: Callable[[int, int], None] | None = None,
     ) -> None:
         super().__init__(groups, prefs, full=True, start=start)
+        self.split = split
+        self.dragged = dragged
         self.index = index or []
         self.go = go
         self.found: list[Found] = []
@@ -386,8 +396,28 @@ class PanelScreen(SettingsScreen):
         self.show_tip()
 
     def on_resize(self, _event: events.Resize) -> None:
+        # Before the settings' own on_resize, which lays out the sides.
+        if self.split is not None:
+            self.side_columns = self.split(self.size.width)
         self.show_tip()
         self.fit()
+
+    def split_again(self) -> None:
+        """Put Claude's side where `split` says it belongs now, such as once
+        the Claude pane above has changed width."""
+        if self.split is not None:
+            self.beside(self.split(self.size.width))
+
+    def beside(self, columns: int | None) -> None:
+        super().beside(columns)
+        self.call_after_refresh(self.show_tip)  # once Claude's side has its width
+        self.call_after_refresh(self.fit)
+
+    def side_dragged(self, columns: int) -> None:
+        if self.dragged is not None:
+            self.dragged(columns, self.size.width)
+        else:
+            super().side_dragged(columns)
 
     def on_descendant_focus(self, _event: events.DescendantFocus) -> None:
         self.show_keys()
@@ -400,6 +430,8 @@ class PanelScreen(SettingsScreen):
     def focus_line(self) -> None:
         """The focus on the line to ask on."""
         self.settings_chosen = False
+        if self.on_tabs:
+            self.set_tabs(False)
         self.query_one(Input).focus()
 
     def focus_settings(self, group: str | None = None) -> None:
@@ -426,20 +458,20 @@ class PanelScreen(SettingsScreen):
         return super().check_action(action, parameters)
 
     def action_up(self) -> None:
-        """↑: from the line back to the settings; in them, up a row."""
+        """↑: from the line back to the settings, or to the tabs if they're
+        below them; in them, up a row."""
         if self.focused is not None:
             self.settings_chosen = True
             self.set_focus(None)
+            self.set_tabs(not self.tabs_on_top)
         else:
             self.action_move("up")
 
-    def action_move(self, direction: str) -> None:
-        index, count = self.selected[self.group.id], self.count()
-        last = index == count - 1 if self.view == "list" else index // self.cols == (count - 1) // self.cols
-        if direction == "down" and last:
+    def beyond(self, direction: str) -> None:
+        """↓ past the settings, and the tabs if they're below, or → past
+        them to Claude's side: the line."""
+        if direction in ("down", "right"):
             self.focus_line()
-        else:
-            super().action_move(direction)
 
     def item_clicked(self, index: int) -> None:
         self.settings_chosen = True
@@ -592,7 +624,7 @@ class PanelScreen(SettingsScreen):
         the line says instead, cut to fit."""
         if not self.query("#tip"):
             return  # not composed yet: it shows them once mounted
-        width = self.size.width or 80
+        width = (self.query_one("#side").size.width if self.is_beside else self.size.width) or 80
         tip, offer = self.talk.tip, self.talk.tip.offer if self.talk.tip is not None else None
         text, room = self.talk.note or (tip.text if tip is not None else ""), width - 7
         text = text if cell_len(text) <= room else text[:max(1, room - 1)] + "…"
@@ -604,7 +636,11 @@ class PanelScreen(SettingsScreen):
     def fit(self) -> None:
         """The answer takes the rows it needs, but leaves the settings their
         tabs, a row of tiles and the description; with less room, it
-        scrolls."""
+        scrolls. Beside the settings, it has the panel's height."""
+        if self.is_beside:
+            for part in self.query("#talk, #matches"):
+                part.styles.max_height = None
+            return
         description = next(iter(self.query("#help")), None)
         rows = 3 + 1 + 2 + (description.outer_size.height if description is not None else 1)
         for part in self.query("#talk, #matches"):
@@ -707,6 +743,10 @@ class _Line(Input):
                 screen.action_up()  # none picked: back to the settings
             else:
                 screen.action_pick(-1 if event.key == "up" else 1)
+        elif event.key == "left" and self.cursor_position == 0 and isinstance(screen, PanelScreen) and screen.is_beside:
+            event.stop()
+            event.prevent_default()
+            screen.focus_settings()  # ← at the line's start: back to the settings, on its left
         elif event.key in ("tab", "up", "down", "enter") and isinstance(screen, PanelScreen) and screen.commanding:
             event.stop()
             event.prevent_default()

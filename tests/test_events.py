@@ -3,7 +3,7 @@ import os
 import stat
 import time
 
-from hill_ops.events import EventLog, command_words, log_dir, prune
+from hill_ops.events import EventLog, command_words, log_dir, prune, used_words
 from hill_ops.paths import state_home
 
 
@@ -27,8 +27,7 @@ def test_each_event_goes_on_a_line_of_its_own(state_home):
 
 
 def test_hill_settings_turn_the_log_off(tmp_path):
-    (tmp_path / "hill").mkdir()
-    (tmp_path / "hill" / "settings.json").write_text('{"events": false}')
+    (tmp_path / "hill" / "settings.json").write_text('{"open_at_start": false, "events": false}')
     log = EventLog.new()
     log.record("hello", "palace")
     assert not log.path.exists()
@@ -61,6 +60,56 @@ def test_a_command_keeps_only_the_apps_own_words():
     assert command_words("rename Secret plans", COMMANDS) == {"name": "rename"}
     assert command_words("settings my folder", COMMANDS) == {"name": "settings"}
     assert command_words("Dear diary", COMMANDS) == {"name": None}
+
+
+SECTIONS = ["List", "Map", "Preview"]
+
+
+def test_a_use_keeps_only_the_apps_own_words():
+    assert used_words({"action": "toggle_map", "by": "key", "part": "List"}, SECTIONS) == {
+        "action": "toggle_map", "by": "key", "part": "List",
+    }
+    assert used_words({"action": "move(-7)", "by": "click", "part": "Map"}, SECTIONS)["action"] == "move(-7)"
+    assert used_words({"action": "app.cursor_down", "by": "key", "part": "Map"}, SECTIONS)["action"] == "app.cursor_down"
+    assert used_words({"action": "scroll_down", "by": "wheel", "part": "Preview"}, SECTIONS)["by"] == "wheel"
+    # Never a title, a path, typed text, nor a part the app's help doesn't name.
+    for bad in (
+        {"action": "Pause and resume", "by": "key", "part": "List"},
+        {"action": "work/085-palace-records-its-keys.md", "by": "key", "part": "List"},
+        {"action": "search('secret plans')", "by": "key", "part": "List"},
+        {"action": "rename(Dear diary)", "by": "key", "part": "List"},
+        {"action": "x" * 41, "by": "key", "part": "List"},
+        {"action": "search", "by": "voice", "part": "List"},
+        {"action": "search", "by": "key", "part": "Dear diary"},
+        {"action": "search", "by": "key"},
+        {"action": ["search"], "by": "key", "part": "List"},
+    ):
+        assert used_words(bad, SECTIONS) is None, bad
+
+
+def test_uses_of_one_key_in_a_row_fold_into_one_line(state_home):
+    log = EventLog.new()
+    for _ in range(3):
+        log.use("palace", action="cursor_down", by="key", part="List")
+    log.use("palace", action="cursor_down", by="key", part="Map")
+    log.use("palace", action="cursor_down", by="key", part="Map")
+    log.record("bye", "palace")  # anything else ends the run first, so the log keeps the order
+    log.use("palace", action="zoom", by="key", part="List")
+    assert [e["event"] for e in lines(log.path)] == ["used", "used", "bye"]
+    log.flush()
+    log.flush()  # nothing left to write
+    used = [(e["app"], e["action"], e["part"], e["times"]) for e in lines(log.path) if e["event"] == "used"]
+    assert used == [("palace", "cursor_down", "List", 3), ("palace", "cursor_down", "Map", 2), ("palace", "zoom", "List", 1)]
+    assert lines(log.path)[0]["by"] == "key"
+
+
+def test_a_run_is_kept_only_while_the_log_is_on(tmp_path):
+    (tmp_path / "hill" / "settings.json").write_text('{"events": false}')
+    log = EventLog.new()
+    log.use("palace", action="zoom", by="key", part="List")
+    log.flush()
+    assert not log.path.exists()
+    EventLog(None).use("palace", action="zoom", by="key", part="List")
 
 
 def test_the_state_folder_follows_the_environment(monkeypatch, tmp_path):

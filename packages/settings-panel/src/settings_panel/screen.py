@@ -22,6 +22,11 @@ from .model import Entry, Group, JsonStore, Listing, Setting, StoreError
 TILE_WIDTH = 22  # columns per tile, gutter included
 PANEL_FRACTIONS = {"1/4": 1 / 4, "1/3": 1 / 3, "1/2": 1 / 2}
 PANEL_KEYS = {"panel_height", "tabs"}
+BESIDE_MIN = 100
+"""Columns the panel needs to put what's beside the settings beside them;
+narrower, it goes under them."""
+SIDE_MIN = 24
+"""Columns each side keeps, the settings and what's beside them."""
 
 TILES_KEYS = [
     Key("←↑↓→", "move"),
@@ -38,6 +43,14 @@ LIST_KEYS = [
     Key("v", "tiles", "toggle_view"),
     Key("Esc", "close", "close"),
 ]
+TABS_KEYS = [
+    Key("←→", "group", "move('right')"),
+    Key("Ret", "settings", "change(1)"),
+    Key("Esc", "close", "close"),
+]
+"""The keys while the tab row has the cursor."""
+
+
 def listing_keys(verb: str) -> list[Key]:
     """The keys of a Listing, whose Ret does `verb`."""
     return [
@@ -46,6 +59,13 @@ def listing_keys(verb: str) -> list[Key]:
         Key("Tab", "group", "next_group(1)"),
         Key("Esc", "close", "close"),
     ]
+
+
+def _start(group: Group | Listing) -> int:
+    """Where a group's cursor starts: on a Listing's `selected` line."""
+    if isinstance(group, Listing) and group.selected:
+        return next((i for i, e in enumerate(group.entries) if e.id == group.selected and not e.separator), 0)
+    return 0
 
 
 TILE_ACTIONS = {"move", "change", "toggle_view", "select_group"}
@@ -74,6 +94,29 @@ class Item(Static):
         self.screen.item_clicked(self.index)
 
 
+class _Divider(Static):
+    """The border between the settings and what's beside them: dragging it
+    sets how wide that is."""
+
+    def render(self) -> str:
+        return "\n".join("│" * self.size.height)
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self.capture_mouse()
+        event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        if self.app.mouse_captured is self and isinstance(self.screen, SettingsScreen):
+            self.screen._size_side(self.screen.size.width - event.screen_x - 1)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self.app.mouse_captured is self:
+            self.release_mouse()
+            if isinstance(self.screen, SettingsScreen):
+                self.screen.side_dragged(self.screen.size.width - event.screen_x - 1)
+        event.stop()
+
+
 class SettingsScreen(ModalScreen[None]):
     """Settings over the bottom of whatever screen is below.
 
@@ -87,19 +130,31 @@ class SettingsScreen(ModalScreen[None]):
     A subclass can add widgets under the settings, above their keys, with
     `compose_under()`, and keys of its own with `panel_keys()`. While one of
     its widgets has the focus, such as an input, the keys that act on the
-    tiles are that widget's.
+    tiles are that widget's. `beside(columns)` puts those widgets beside the
+    settings instead, on the right, with a border between that you can drag.
     """
 
     DEFAULT_CSS = """
     SettingsScreen { background: transparent; }
     SettingsScreen #bottom { dock: bottom; height: auto; }
     SettingsScreen.-full #bottom { height: 100%; }
+    SettingsScreen #split { height: auto; background: $surface; }
+    SettingsScreen.-full #split { height: 1fr; }
     SettingsScreen #panel { height: 12; background: $surface; border-top: solid $accent; }
     SettingsScreen.-full #panel { height: 1fr; }
+    SettingsScreen #side { height: auto; }
+    SettingsScreen #divider { display: none; width: 1; height: 1fr; color: $accent; }
+    SettingsScreen #divider:hover { color: $text; }
+    SettingsScreen #split.-beside { layout: horizontal; border-top: solid $accent; }
+    SettingsScreen #split.-beside #panel { width: 1fr; height: 1fr; border-top: none; }
+    SettingsScreen #split.-beside #divider { display: block; }
+    SettingsScreen #split.-beside #side { height: 1fr; align: left bottom; }
     SettingsScreen #tabs { height: 1; background: $panel; }
     SettingsScreen #tabs.-bottom { dock: bottom; }
     SettingsScreen .tab { width: auto; padding: 0 1; }
     SettingsScreen .tab.-current { background: $accent; color: $text; text-style: bold; }
+    SettingsScreen.-on-tabs .tab.-current { text-style: bold reverse; }
+    SettingsScreen.-on-tabs Item.-selected { background: $accent 20%; }
     SettingsScreen #body { height: 1fr; padding: 0 1; }
     SettingsScreen #tiles { layout: grid; grid-size: 1; grid-gutter: 1 1; grid-rows: 2; height: auto; }
     SettingsScreen .tile { height: 2; padding: 0 1; background: $boost; }
@@ -140,8 +195,15 @@ class SettingsScreen(ModalScreen[None]):
         self.full = full
         self.close_keys = close_keys
         self.group_index = next((i for i, g in enumerate(groups) if g.id == start), 0)
-        self.selected = {group.id: 0 for group in groups}
+        self.selected = {group.id: _start(group) for group in groups}
         self.cols = 1
+        self.on_tabs = False
+        """Whether the tab row has the cursor, where ←→ switch group."""
+        self.side_columns: int | None = None
+        """How wide what `compose_under()` yields is asked to be, beside the
+        settings; None for under them."""
+        self.is_beside = False
+        """Whether it's beside the settings now: asked to be, with room."""
 
     # -- the panel's own state, read fresh so changes apply right away --
 
@@ -201,16 +263,58 @@ class SettingsScreen(ModalScreen[None]):
         # Nothing may sit above the panel: any widget there, even a
         # transparent one, would blank out the screen behind it.
         with Vertical(id="bottom"):
-            yield Vertical(id="panel")
-            yield from self.compose_under()
+            with Container(id="split"):
+                yield Vertical(id="panel")
+                yield _Divider(id="divider")
+                with Vertical(id="side"):
+                    yield from self.compose_under()
             yield Keyline(*TILES_KEYS, id="settings-keys", classes="-active")
 
     def compose_under(self) -> ComposeResult:
-        """Widgets under the settings, above their keys: none here, for a
-        subclass to add its own."""
+        """Widgets under the settings, above their keys, or beside them (see
+        `beside`): none here, for a subclass to add its own."""
         yield from ()
 
+    def beside(self, columns: int | None) -> None:
+        """Put what `compose_under()` yields beside the settings, on the
+        right, `columns` wide, with a border between them; None puts it under
+        them again. Under `BESIDE_MIN` columns it goes under them anyway, and
+        each side keeps `SIDE_MIN`."""
+        self.side_columns = columns
+        if self.is_mounted:
+            self._lay_side()
+
+    def side_dragged(self, columns: int) -> None:
+        """The border beside the settings was dragged and let go, for what's
+        beside them to be `columns` wide: it stays so. A subclass can keep
+        the width, or another."""
+        self.beside(columns)
+
+    def _lay_side(self) -> None:
+        width = self.size.width
+        on = self.side_columns is not None and width >= BESIDE_MIN
+        changed = on != self.is_beside
+        self.is_beside = on
+        self.query_one("#split").set_class(on, "-beside")
+        self.set_class(on, "-beside")
+        self._size_side(self.side_columns if on else None)
+        if changed:
+            self.size_panel()
+        if self.view == "tiles":
+            self.call_after_refresh(self.set_columns)  # once the settings have their new width
+
+    def _size_side(self, columns: int | None) -> None:
+        """What's beside the settings `columns` wide, within bounds; None
+        for under them, across."""
+        side = self.query_one("#side")
+        if columns is None or not self.is_beside:
+            side.styles.width = None
+            return
+        width = self.size.width
+        side.styles.width = max(SIDE_MIN, min(columns, width - 1 - SIDE_MIN))
+
     async def on_mount(self) -> None:
+        self._lay_side()
         await self.build_panel()
 
     def on_click(self, event: events.Click) -> None:
@@ -245,9 +349,14 @@ class SettingsScreen(ModalScreen[None]):
         if self.full:
             return  # the panel takes the screen, but what's under it
         fraction = PANEL_FRACTIONS.get(self.pref("panel_height", "1/3"), 1 / 3)
-        self.query_one("#panel").styles.height = max(9, round(self.size.height * fraction))
+        rows = max(9, round(self.size.height * fraction))
+        # Side by side, both take the panel's height; else what's under the
+        # settings adds its own rows.
+        self.query_one("#split").styles.height = rows if self.is_beside else None
+        self.query_one("#panel").styles.height = None if self.is_beside else rows
 
     def on_resize(self, event: events.Resize) -> None:
+        self._lay_side()
         self.size_panel()
         if self.view == "tiles":
             self.set_columns()
@@ -294,8 +403,11 @@ class SettingsScreen(ModalScreen[None]):
             self.show_help()
 
     def panel_keys(self) -> list[Key]:
-        """The keys shown under the panel: the tiles' or the list's; a
-        subclass can add its own."""
+        """The keys shown under the panel: the tab row's, the tiles' or the
+        list's; a subclass can add its own."""
+        if self.on_tabs:
+            into = "↓" if self.tabs_on_top else "↑"
+            return [TABS_KEYS[0], Key(into, "settings", "change(1)"), *TABS_KEYS[1:]]
         if isinstance(self.group, Listing):
             return listing_keys(self.group.verb)
         return TILES_KEYS if self.view == "tiles" else LIST_KEYS
@@ -382,22 +494,92 @@ class SettingsScreen(ModalScreen[None]):
     def item_clicked(self, index: int) -> None:
         if isinstance(self.group, Listing) and self.group.entries[index].separator:
             return
+        if self.on_tabs:
+            self.set_tabs(False)
         if index == self.selected[self.group.id]:
             self.action_change(1)
         else:
             self.select(index)
+            self._moved()
+
+    def _moved(self) -> None:
+        """Tell a Listing's `on_move` the line the cursor moved to."""
+        group = self.group
+        if isinstance(group, Listing) and group.on_move is not None and (entry := self.entry) is not None:
+            group.on_move(entry)
 
     # -- actions --
 
     def action_close(self) -> None:
         self.dismiss()
 
-    def action_move(self, direction: str) -> None:
+    @property
+    def tabs_on_top(self) -> bool:
+        return self.pref("tabs", "top") == "top"
+
+    def set_tabs(self, on: bool) -> None:
+        """Put the cursor on the tab row (`on`), or back on the settings."""
+        self.on_tabs = on
+        self.set_class(on, "-on-tabs")
+        self.show_keys()
+
+    def at_edge(self, direction: str) -> bool:
+        """Whether ↑ or ↓ (`direction`) would go past the group's first or
+        last row of settings or lines."""
         index, count = self.selected[self.group.id], self.count()
+        step = 1 if direction == "down" else -1
+        if count == 0:
+            return True
+        if isinstance(self.group, Listing):
+            return self._pickable(index + step, step) is None
+        if self.view == "list":
+            return not 0 <= index + step < count
+        cols = self.cols
+        return index < cols if step < 0 else index // cols == (count - 1) // cols
+
+    def _at_right(self, index: int, count: int) -> bool:
+        """Whether → has nothing to do on setting `index`: in a Listing, or
+        on a row's last tile; in a list, ←→ change the value."""
+        if isinstance(self.group, Listing):
+            return True
+        if self.view == "list":
+            return False
+        return count == 0 or (index + 1) % self.cols == 0 or index + 1 >= count
+
+    def beyond(self, direction: str) -> None:
+        """↑ or ↓ past the settings and the tab row, or → past them while
+        something is beside them: nothing here, for a subclass with more
+        under or beside the settings to go there."""
+
+    def action_move(self, direction: str) -> None:
+        # The tab row sits above the settings, or below them: ↑ from the
+        # first row, or ↓ from the last, goes to it, and there ←→ switch group.
+        toward_tabs = "up" if self.tabs_on_top else "down"
+        if self.on_tabs:
+            if direction in ("left", "right"):
+                self.select_group((self.group_index + (1 if direction == "right" else -1)) % len(self.groups))
+            elif direction == toward_tabs:
+                self.beyond(direction)
+            else:
+                self.set_tabs(False)
+            return
+        if direction in ("up", "down") and self.at_edge(direction):
+            if direction == toward_tabs:
+                self.set_tabs(True)
+            else:
+                self.beyond(direction)
+            return
+        index, count = self.selected[self.group.id], self.count()
+        # Side by side, → where it has nothing else to do crosses to what's
+        # beside the settings: in a Listing, and from a row's last tile.
+        if direction == "right" and self.is_beside and self._at_right(index, count):
+            self.beyond("right")
+            return
         if isinstance(self.group, Listing):
             step = 1 if direction == "down" else -1
             if direction in ("up", "down") and (to := self._pickable(index + step, step)) is not None:
                 self.select(to)
+                self._moved()
             return
         if self.view == "list":
             if direction in ("left", "right"):
@@ -417,6 +599,10 @@ class SettingsScreen(ModalScreen[None]):
         self.select(index)
 
     def action_change(self, delta: int) -> None:
+        if self.on_tabs:
+            if delta > 0:
+                self.set_tabs(False)
+            return
         group = self.group
         if isinstance(group, Listing):
             if delta > 0 and (entry := self.entry) is not None and group.on_pick is not None:
@@ -458,6 +644,16 @@ class SettingsScreen(ModalScreen[None]):
             return
         await self.show_group()
 
+    def add_group(self, group: Group | Listing, index: int = 0, show: bool = False) -> None:
+        """Add a tab for `group` at `index`, such as a Listing that came
+        after the panel opened; the group shown stays, unless `show`."""
+        index = max(0, min(index, len(self.groups)))
+        self.groups.insert(index, group)
+        self.selected.setdefault(group.id, _start(group))
+        if show or index <= self.group_index:
+            self.group_index = index if show else self.group_index + 1
+        self.run_worker(self.build_panel(), exclusive=True)
+
     def show_entries(self, listing: str, entries: list[Entry]) -> None:
         """Give the Listing with the id `listing` new lines, and show them if
         it's shown, the same line selected (by its `id`) if it's still
@@ -471,3 +667,20 @@ class SettingsScreen(ModalScreen[None]):
         self.selected[listing] = at if at is not None else min(self.selected[listing], max(0, len(entries) - 1))
         if self.group is group:
             self.run_worker(self.show_group(), exclusive=True)
+
+    def select_entry(self, listing: str, id: str) -> bool:
+        """Put the cursor of the Listing with the id `listing` on its line
+        with `id`, unless it's on one already, without telling `on_move`;
+        False if it has no such line."""
+        group = next((g for g in self.groups if isinstance(g, Listing) and g.id == listing), None)
+        if group is None or not id:
+            return False
+        lines = [i for i, e in enumerate(group.entries) if e.id == id and not e.separator]
+        if not lines:
+            return False
+        if self.selected[listing] not in lines:
+            if self.group is group and len(self.items()) == len(group.entries):
+                self.select(lines[0])
+            else:
+                self.selected[listing] = lines[0]
+        return True

@@ -14,10 +14,14 @@ from keyline import Keyline
 from settings_panel import SettingsScreen
 import hill_ops.panel
 from hill_ops.events import EVENTS, EventLog
+from hill_ops.layout import PANEL_CLAUDE
 from hill_ops.panel import Panel, SettingsApp
 from hill_ops.screens import HelpScreen, PanelScreen
 from hill_client import Client
 
+# The help line shows a group's `where`, its file unless the profile says:
+# under tmp_path that is long enough to wrap, by as many rows as the path
+# is long, and move the rows the tests check (work/029).
 PROFILE = """\
 app = "demo"
 
@@ -25,6 +29,7 @@ app = "demo"
 id = "list"
 name = "List"
 file = "${DEMO_HOME}/settings.json"
+where = "demo/settings.json"
 
   [[groups.settings]]
   key = ["notes", "sort"]
@@ -36,6 +41,7 @@ file = "${DEMO_HOME}/settings.json"
 id = "preview"
 name = "Preview"
 file = "${DEMO_HOME}/settings.json"
+where = "demo/settings.json"
 
   [[groups.settings]]
   key = ["notes", "preview"]
@@ -49,10 +55,12 @@ class FakeTmux:
     """Records tmux commands; the window is 30 rows, and the pane with the
     focus is the one last selected, the app's (%0) to start with. A new
     window's pane is %10, %11 and so on. What tmux's control mode reports
-    comes from `report()`, and `signal()` ends a `wait()`."""
+    comes from `report()`, and `signal()` ends a `wait()`. A pane's width is
+    in `widths`, 30 if it isn't."""
 
     def __init__(self):
         self.calls = []
+        self.widths = {}
         self.active = "%0"
         self.next_pane = 10
         self.reports = asyncio.Queue()
@@ -71,6 +79,8 @@ class FakeTmux:
             return "@0"
         if args[:3] == ("display", "-p", "-t") and args[4:] == ("#{pane_id}",):
             return self.active
+        if args[:3] == ("display", "-p", "-t") and args[4:] == ("#{pane_width}",):
+            return str(self.widths.get(args[3], 30))
         if args[-1:] == ("#{@hill-status}",):
             return "0"
         if args[-1:] == ("#{window_width} #{window_height}",):
@@ -232,6 +242,43 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
     events = [json.loads(line) for line in (env.root / "events.jsonl").read_text().splitlines()]
     assert {"event": "overview.pick", "app": "demo"} in [{k: e[k] for k in ("event", "app")} for e in events]
     assert "b/2.md" not in (env.root / "events.jsonl").read_text()
+
+
+def test_the_overviews_cursor_and_the_apps_selection_follow_each_other(env):
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile)
+        demo.on("overview.cursor", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        lines = [{"id": "a/1.md", "text": "first"}, {"separator": True}, {"id": "b/2.md", "text": "second"},
+                 {"id": "c/3.md", "text": "third"}]
+        demo.send("overview", title="Overview", lines=lines)
+        demo.send("overview.select", id="b/2.md")  # before the panel opens
+        await until(lambda: panel.hub.active.overview_selected == "b/2.md", "selected")
+        demo.send("command.open")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        screen = panel.screen
+        seen = [screen.entry.id]
+        screen.set_focus(None)
+        await pilot.press("down")
+        await until(lambda: heard, "overview.cursor")
+        demo.send("overview.select", id="a/1.md")  # the app moved: the cursor follows, unheard
+        await until(lambda: screen.entry.id == "a/1.md", "follows")
+        demo.send("overview.select", id="z/9.md")  # not in the overview: the cursor stays
+        demo.send("overview", title="Overview", lines=lines)
+        await pilot.pause()
+        await pilot.pause()
+        seen.append(screen.entry.id)
+        demo.close()
+        await task
+        return seen, heard
+
+    seen, heard = run_panel(env, script)
+    assert seen == ["b/2.md", "a/1.md"]
+    assert heard == [{"id": "c/3.md"}]
 
 
 def test_a_click_on_a_hint_runs_it_in_the_app(env):
@@ -604,7 +651,7 @@ def test_the_event_log_turns_off_in_hills_settings(env):
     assert "Event log" in run_panel(env, script, log)
     events = [json.loads(line)["event"] for line in log.path.read_text().splitlines()]
     assert [e for e in events if e != "problem"] == ["settings.open"]  # the tip asked for may come first
-    assert json.loads((env.root / "hill" / "settings.json").read_text()) == {"events": False}
+    assert json.loads((env.root / "hill" / "settings.json").read_text()) == {"open_at_start": False, "events": False}
 
 
 def test_an_apps_error_is_logged_not_shown(env):
@@ -625,6 +672,31 @@ def test_an_apps_error_is_logged_not_shown(env):
     assert run_panel(env, script, log) == ["quit"]  # no note on the strip: the app shows its errors itself
     errors = [json.loads(line) for line in log.path.read_text().splitlines() if '"error"' in line]
     assert [(e["app"], e["what"]) for e in errors] == [("demo", "push failed"), ("demo", "x" * 200)]
+
+
+def test_an_apps_keys_go_in_the_log_by_name_a_run_on_one_line(env, monkeypatch):
+    monkeypatch.setattr(hill_ops.panel, "USED_SETTLE", 0.2)
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")],
+                      help=[("List", [("z", "zoom")]), ("Map", [("g", "the map from here")])])
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        for _ in range(3):
+            demo.send("used", action="cursor_down", by="key", part="List")
+        demo.send("used", action="Secret plans", by="key", part="List")  # never a title
+        demo.send("used", action="zoom", by="key", part="Dear diary")  # nor a part the help doesn't name
+        demo.send("used", action="map_here", by="click", part="Map")
+        await until(lambda: log.path.exists() and log.path.read_text().count('"used"') == 2, "the runs logged")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    used = [json.loads(line) for line in log.path.read_text().splitlines() if '"used"' in line]
+    assert [(e["app"], e["action"], e["by"], e["part"], e["times"]) for e in used] == [
+        ("demo", "cursor_down", "key", "List", 3), ("demo", "map_here", "click", "Map", 1),
+    ]
 
 
 CLAUDE_KEYS = [(",", "settings", "app.settings"), ("Alt-c", "Claude", "hill.claude")]
@@ -862,7 +934,8 @@ def test_a_long_answer_leaves_the_settings_room(env, agent_log, monkeypatch):
     where, keys = run_panel(env, script)
     assert where["body"] == (where["tabs"][0] + 1, 2)  # the tabs, then a row of tiles
     assert where["help"][0] == where["body"][0] + 2  # the description under them
-    assert where["talk"] == (where["help"][0] + where["help"][1], 2)  # then the answer, which scrolls
+    below = where["help"][0] + where["help"][1]
+    assert where["talk"] == (below, where["tip"][0] - below)  # then the answer, down to the tip, which scrolls
     assert ("PgUp PgDn", "scroll") in keys
 
 
@@ -912,8 +985,7 @@ def test_alt_c_in_the_help_gives_a_tip_about_whats_shown(env, agent_log, monkeyp
 
 
 def test_tips_that_are_off_and_a_claude_that_cant_start_say_so(env, agent_log, monkeypatch):
-    (env.root / "hill").mkdir()
-    (env.root / "hill" / "settings.json").write_text('{"claude_tips": "off"}')
+    (env.root / "hill" / "settings.json").write_text('{"open_at_start": false, "claude_tips": "off"}')
     log = EventLog(env.root / "events.jsonl")
 
     async def script(panel, pilot, tmux):
@@ -963,6 +1035,104 @@ def test_down_and_up_move_between_the_settings_and_the_line(env):
     seen, typed_in, view, group = run_panel(env, script)
     assert seen == [("←↑↓→", "move"), ("Ret", "ask"), ("←↑↓→", "move"), ("↑↓", "move")]
     assert (typed_in, view, group) == ("v1 ", "list", "list")
+
+
+def test_up_from_the_first_row_reaches_the_tabs_where_arrows_switch_tab(env):
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux, "settings.open", group="list")
+        screen = panel.screen
+        await pilot.press("up")  # the first row: the tabs
+        on_tabs = keys_shown(panel)[:2]
+        await pilot.press("right")
+        await pilot.pause()
+        groups = [screen.group.id]
+        await pilot.press("down", "down")  # the settings, then the line
+        line = screen.focused is not None
+        # Tabs below the settings: ↓ from the last row reaches them, ↓ again the line.
+        panel.prefs.set(("tabs",), "bottom", "top")
+        await screen.build_panel()
+        await pilot.press("up")  # from the line: the tabs, just above it
+        below = screen.on_tabs
+        await pilot.press("left")
+        await pilot.pause()
+        groups.append(screen.group.id)
+        await pilot.press("down")
+        demo.close()
+        await task
+        return on_tabs, groups, line, below, screen.focused is not None
+
+    on_tabs, groups, line, below, line_again = run_panel(env, script)
+    assert on_tabs == [("←→", "group"), ("↓", "settings")]
+    assert groups == ["preview", "list"]
+    assert line and below and line_again
+
+
+def test_the_panel_opens_at_start_the_app_keeping_the_focus_on_the_overview(env, monkeypatch):
+    (env.root / "hill" / "settings.json").write_text("{}")  # Open at start: on, the default
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: ("resize-pane", "-t", "%1", "-y", "10") in tmux.calls, "grown at the hello")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "the panel")
+        screen = panel.screen
+        first = screen.group.id
+        # The overview comes after the hello: it's the first tab, and shown.
+        demo.send("overview", title="Overview", where="work items", lines=[{"id": "a/1.md", "text": "first item"}])
+        await until(lambda: screen.group.id == "demo:overview", "the overview shown")
+        tabs = [str(t.render()) for t in screen.query(".tab")]
+        focus = (tmux.active, panel.app_focus)
+        # Once the panel has had the focus, another overview doesn't take it over.
+        panel.app_focus = True
+        screen.select_group(1)
+        await until(lambda: screen.group.id == "list", "the list")
+        other = Client(env.socket, "other")
+        task2 = asyncio.create_task(other.run())
+        await until(lambda: panel.hub.active.app == "other", "another hello")
+        other.send("overview", title="Theirs", lines=[{"id": "b/2.md", "text": "second item"}])
+        await until(lambda: len(screen.query(".tab")) == len(tabs) + 1, "the other overview's tab")
+        await pilot.pause()
+        more = [str(t.render()) for t in screen.query(".tab")][:3]
+        for client in (demo, other):
+            client.close()
+        await asyncio.gather(task, task2)
+        return first, tabs, focus, more, screen.group.id
+
+    first, tabs, focus, more, after = run_panel(env, script)
+    assert first == "list"  # no overview yet: the app's first group
+    assert tabs[0] == "1 Overview" and tabs[1] == "2 List"
+    assert focus == ("%0", False)  # the app keeps the focus
+    assert more == ["1 Overview", "2 Theirs", "3 List"]  # overviews first
+    assert after == "list"
+
+
+def test_the_panel_opens_at_start_once_only(env):
+    (env.root / "hill" / "settings.json").write_text("{}")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: ("resize-pane", "-t", "%1", "-y", "10") in tmux.calls, "grown at the hello")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "the panel")
+        await pilot.press("escape")
+        await pilot.pause()
+        other = Client(env.socket, "other")
+        task2 = asyncio.create_task(other.run())
+        await until(lambda: panel.hub.active.app == "other", "another hello")
+        await pilot.pause()
+        panel.open_at_start()  # as the timer does
+        await pilot.pause()
+        for client in (demo, other):
+            client.close()
+        await asyncio.gather(task, task2)
+        return panel.panel()
+
+    assert run_panel(env, script) is None
 
 
 def test_the_panel_stays_open_until_esc(env, agent_log):
@@ -1178,6 +1348,7 @@ THEMED = PROFILE + """
 id = "look"
 name = "Look"
 file = "${DEMO_HOME}/settings.json"
+where = "demo/settings.json"
 
   [[groups.settings]]
   key = ["theme"]
@@ -1258,6 +1429,59 @@ def test_an_app_runs_programs_beside_it_and_one_over_them(env):
     assert "a.md" not in log.path.read_text()  # the program's name, not its arguments
 
 
+def test_claude_sits_beside_the_settings_under_the_claude_pane(env):
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]},
+                  claude={"name": "Claude", "argv": ["demo", "claude"]})
+        await until(lambda: panel.layout.row == ["%10", "%11"], "the side panes")
+        tmux.widths["%11"] = 42
+        await open_panel(demo, panel, pilot, tmux, "settings.open", group="list")
+        screen = panel.screen
+        side = lambda: (screen.is_beside, screen.query_one("#side").region.width)  # noqa: E731
+        seen = {"narrow": side()}  # 80 columns: under the settings
+        await pilot.resize_terminal(140, 10)
+        await until(lambda: side() == (True, 42), "aligned under the Claude pane")
+        seen["full height"] = screen.query_one("#side").region.height == screen.query_one("#panel").region.height
+        tmux.widths["%11"] = 50  # the Claude pane's border dragged
+        tmux.report("%layout-change", "@0", "b25d,140x30,0,0{35x30,0,0,0,104x30,36,0[104x20,36,0{53x20,36,0,10,50x20,90,0,11},104x10,36,21,1]}")
+        await until(lambda: side() == (True, 50), "following the Claude pane")
+        # Dragging the border between the sides: Claude takes a share of its own.
+        divider = screen.query_one("#divider").region.x
+        await pilot.mouse_down("#divider")
+        await pilot.mouse_up(offset=(divider - 20, 3))
+        await until(lambda: side() == (True, 70), "the share dragged to")
+        seen["kept"] = panel.prefs.get(("layout", "panel_claude"))
+        tmux.widths["%11"] = 42
+        panel.apply_layout()
+        await pilot.pause()
+        seen["stays"] = side()
+        panel.prefs.set(("layout", "panel_claude"), "aligned", "aligned")
+        panel.hill_setting_changed(screen.groups[0], PANEL_CLAUDE, "aligned")
+        await until(lambda: side() == (True, 42), "aligned again")
+        # → from a row's last tile crosses to the line, ← at its start back.
+        # The last tile ends a row however many a row holds: the columns
+        # follow the new width only after a refresh (work/030).
+        screen.select(screen.count() - 1)
+        await pilot.press("right")
+        seen["crossed"] = screen.focused is not None
+        await pilot.press("left")
+        seen["back"] = screen.focused is None
+        await pilot.resize_terminal(90, 10)
+        await until(lambda: not side()[0], "under the settings again")
+        demo.close()
+        await task
+        return seen
+
+    seen = run_panel(env, script)
+    assert seen["narrow"][0] is False
+    assert seen["full height"]
+    assert seen["kept"] == "50%" and seen["stays"] == (True, 70)
+    assert seen["crossed"] and seen["back"]
+
+
 def test_the_strip_shows_the_keys_of_the_app_in_the_pane_with_the_focus(env):
     async def script(panel, pilot, tmux):
         palace = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")])
@@ -1287,6 +1511,63 @@ def test_the_strip_shows_the_keys_of_the_app_in_the_pane_with_the_focus(env):
     # The preview is the app's; the strip, focused, stays with the app it took the focus from.
     assert seen == [["settings"], ["quit"], ["quit"], ["quit"]]
     assert back_to == "%10"  # where the focus goes when the strip shrinks
+
+
+def test_a_layout_tmux_reports_again_unchanged_is_not_a_change(env, monkeypatch):
+    # settle sizes the panes, and tmux reports even a resize that changes
+    # nothing: answered, it would settle again, a few times a second.
+    monkeypatch.setattr(hill_ops.panel, "SETTLE", 0.05)
+    settles = lambda tmux: sum(call[:2] == ("list-panes", "-a") for call in tmux.calls)  # noqa: E731
+
+    async def script(panel, pilot, tmux):
+        await until(lambda: panel.window == "@0", "the window")
+        seen = []
+        for layout in ["abcd,80x30,0,0,0", "abcd,80x30,0,0,0", "abce,90x30,0,0,0"]:
+            tmux.report("%layout-change", "@0", layout, layout, "*")
+            await pilot.pause(0.2)
+            seen.append(settles(tmux))
+        return seen
+
+    assert run_panel(env, script) == [1, 1, 2]
+
+
+def test_a_window_growing_while_the_layout_settles_is_not_a_dragged_border(env, monkeypatch):
+    # The window grows from 100 to 140 columns while settle looks: tmux has
+    # scaled the app to 35, 25% as before. Its size and the window's read
+    # apart would make that 35% of a 100-wide window, a drag (work/021).
+    monkeypatch.setattr(hill_ops.panel, "SETTLE", 0.05)
+
+    class Growing(FakeTmux):
+        def run(self, *args):
+            if args[:1] == ("display",) and args[-1].startswith("#{window_width} #{window_height} #{window_zoomed_flag}"):
+                self.calls.append(args)
+                return "100 30 0 0"  # before
+            if args[:2] == ("list-panes", "-a"):
+                return "%0 %1 %10 %11"
+            if args[:1] == ("list-panes",) and args[-1].startswith("#{pane_id} #{pane_width}"):
+                self.calls.append(args)
+                rows = [("%0", 35, 30), ("%10", 62, 29), ("%11", 42, 29)]  # after
+                return "\n".join(f"{p} {w} {h}" + (" 140 30 0 0" if "#{window_width}" in args[-1] else "") for p, w, h in rows)
+            return super().run(*args)
+
+    async def go():
+        tmux = Growing()
+        panel = Panel(Path(env.socket), app_pane="%0", tmux=tmux)
+        async with panel.run_test(size=(80, 1)) as pilot:
+            await pilot.pause()
+            demo = Client(env.socket, "demo", env.profile)
+            task = asyncio.create_task(demo.run())
+            await until(lambda: panel.hub.active is not None, "hello")
+            demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]}, claude={"name": "Claude", "argv": ["demo", "claude"]})
+            await until(lambda: panel.layout.row == ["%10", "%11"], "the side panes")
+            tmux.report("%layout-change", "@0", "abcd,140x30,0,0,0", "abcd,140x30,0,0,0", "*")
+            await until(lambda: any(c[:1] == ("list-panes",) and "#{pane_width}" in c[-1] for c in tmux.calls), "settled")
+            await pilot.pause(0.1)
+            demo.close()
+            await task
+            return panel.prefs.get(("layout", "app"))
+
+    assert asyncio.run(go()) is None  # no width saved
 
 
 def test_a_new_window_size_is_logged_and_claude_offers_a_tip_about_the_layout(env, agent_log, monkeypatch):
@@ -1485,3 +1766,15 @@ def test_the_strip_shows_the_time_as_its_setting_says(env):
     assert re.fullmatch(r"\d\d:\d\d", h24)
     assert re.fullmatch(r"\d{1,2}:\d\d [AP]M", h12)
     assert off == ""
+
+
+def test_a_minute_that_turns_after_the_strip_has_gone_does_nothing(env):
+    # As the panel closes, the strip goes before the last timers run, and
+    # the minute can turn in between (work/031).
+    async def script(panel, pilot, tmux):
+        await panel.query_one("#strip", Keyline).remove()
+        timers = len(panel._timers)
+        panel.tick()
+        return len(panel._timers) - timers
+
+    assert run_panel(env, script) == 0  # and no new tick either

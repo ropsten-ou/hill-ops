@@ -26,7 +26,9 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
 
 - **Keys:** arrows move (in a list, ←→ change), Ret/Space next value,
   Backspace previous, Tab or 1–9 switch group, v tiles/list, Esc closes.
-  Clicking selects; clicking again changes.
+  ↑ from the first row (↓ from the last, with the tabs below) puts the
+  cursor on the tab row, where ←→ switch group, and ↓ (↑) or Ret go back
+  to the settings. Clicking selects; clicking again changes.
 - **Opening and closing:** `start=` names the group to open on, e.g. the one
   for the part of the app that had focus (an unknown id opens the first).
   `close_keys=` are keys that close the panel besides Esc, such as the one
@@ -66,10 +68,24 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
   overriding `panel_keys()`; `show_keys()` shows them again, e.g. once the
   focus has moved. While one of its widgets has the focus, such as an input,
   the keys for the tiles (arrows, Ret, Space, Backspace, v, 1–9) are that
-  widget's; Tab and Esc still switch group and close.
+  widget's; Tab and Esc still switch group and close. `on_tabs` says
+  whether the tab row has the cursor; `beyond(direction)` hears ↑ or ↓
+  past the settings and the tab row, or → past them while something is
+  beside them, for a subclass with more there, and does nothing here.
+- **Beside the settings:** `beside(columns)` puts what `compose_under()`
+  yields on the right of the settings instead, `columns` wide, both at the
+  panel's full height, with a border between them; `beside(None)` puts it
+  under them again. Under 100 columns of panel it goes under them
+  anyway, and each side keeps at least 24 columns.
+  `side_columns` is the width asked for, and `is_beside` whether it's
+  beside them now. → in a Listing, or from a row's last tile, goes to
+  `beyond("right")` (in a list, ←→ still change). Dragging the border sets
+  the width as you drag; letting go calls `side_dragged(columns)`, which
+  keeps it, for a subclass to keep the width, or another.
 - **Lists to pick from:** a `Listing` in `groups` is a tab of lines rather
   than settings, such as what's due across projects: `Listing(id, name,
-  where, entries, on_pick, verb="open", empty="Nothing here.")`. Each line
+  where, entries, on_pick, verb="open", empty="Nothing here.", on_move=None,
+  selected="")`. Each line
   is an `Entry(text, help="", id="", separator=False)`, its text a string
   or Rich Text; the description under the list is the selected line's
   `help`, or `where`. A `separator` is a rule across the list's width,
@@ -77,11 +93,20 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
   it does nothing, and it's never `entry`.
   A Listing is always a list: ↑↓ move, and Ret (shown as `verb`), or a
   click on the selected line, calls `on_pick(entry)`; the settings' other
-  keys do nothing there, and `empty` shows while it has no lines. While
-  open, `entry` is the selected line (None elsewhere), `count()` how many
-  lines or settings the group shown has, and `show_entries(id, entries)`
-  gives a Listing new lines, keeping the selected one by its `id`. A
+  keys do nothing there, and `empty` shows while it has no lines. The
+  cursor starts on the line whose `id` is `selected`, else the first, and
+  each move, by ↑↓ or a click on another line, calls `on_move(entry)`, so
+  that something else can follow the cursor. While open, `entry` is the
+  selected line (None elsewhere), `count()` how many lines or settings the
+  group shown has, `show_entries(id, entries)` gives a Listing new lines,
+  keeping the selected one by its `id`, and `select_entry(id, line_id)`
+  puts its cursor on the first line with `line_id`, unless it's on one
+  already, without calling `on_move`, so that following something else
+  doesn't echo back to it; it gives False if there's no such line. A
   Listing has no `setting`.
+- **Tabs added later:** `add_group(group, index=0, show=False)` adds a tab
+  to the open panel, such as a Listing whose lines came after it opened;
+  the group shown stays, unless `show`.
 - **Panel state:** `prefs` holds the panel's height and whether the group
   tabs go above the settings or below them (see
   `panel_settings()`) and each group's tiles/list choice.

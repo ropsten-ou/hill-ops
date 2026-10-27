@@ -35,6 +35,8 @@ from .work import Item, Project, clean_title, open_items
 
 COMMAND = "claude-agent-acp"
 """Claude's agent, found on the PATH; $HILL_CLAUDE_AGENT names another."""
+NAME = "hill-ops/strip"
+"""The session's name, as other Claude sessions' ListAgents shows it."""
 SESSIONS = 5
 """How many sessions of the log Claude reads first, this one included."""
 EVENTS = 400
@@ -55,8 +57,9 @@ key, command or help section is and take them there, and you offer the \
 app's commands and settings that do what they want. When what they want \
 doesn't exist yet, you say so, look for it among the open work items, and \
 else offer to file one. The strip \
-grows into a panel with the app's settings; under them is your tip, on a \
-line of its own, and under that one line for both commands and you: what \
+grows into a panel with the app's settings on the left and you on the right, \
+under the Claude pane when there is one (under the settings in a narrow strip): \
+your tip, on a line of its own, and under it one line for both commands and you: what \
 they type after ":" is one of the app's commands, which the app runs; \
 anything else comes to you. Your answer shows above the tip. An app may run panes beside it, in columns: a \
 view in the middle, such as palace's preview, and a Claude pane on the right, \
@@ -67,7 +70,10 @@ one; the keys, commands and help of the other apps it knows, as they last \
 ran; the open work items of the projects you can file in (hill-ops, and apps \
 whose profile names a work folder), each with its number, status, title \
 and the start of its Goal; the lines of its overview, the panel's first tab, when it sends one \
-(palace's: the work items that want something, each with its id); every \
+(palace's: the work items that want something, then, below a rule, those \
+in progress, each with its id and, in its help, why it's there and its next \
+step), and their focus when the app says one (palace's: the projects it's \
+zoomed on); every \
 setting, with its value and choices; and an event log of their \
 last few sessions: what they did through the strip (settings, help, the \
 command line, hints they clicked, questions they asked you, borders they \
@@ -113,7 +119,17 @@ the project it belongs to: the app's own when it's about the app, hill-ops's \
 when it's about the strip, the panel, the layout or you. You have no tools: you can't \
 read or change their files, and real work on what's in the app, such as \
 writing a note or working on a work item, is for the Claude the app runs \
-beside it, if any; say so, and offer what gets them there. When one of the \
+beside it, if any; say so, and offer what gets them there. Asked what's \
+next, or what to work on, weigh the overview's lines: what asks them or \
+waits on them first (Claude asking in a session, a dead job, a wait that's \
+over, a decision), then what's in progress, then what's open. When the overview says their \
+focus, pick only within it, from the overview and the open work items \
+alike; if nothing there is worth picking up, say so. Name one \
+item, two at most, each with why in a line, from its next step, and offer \
+the app's command that selects it, with the item as its help says (in \
+palace, "select <project> <number>"), if the app lists one; say that the \
+work happens in the item's own session, which the app starts (in palace, \
+w). When one of the \
 app's commands, one setting changed or one section of the help would do \
 what they want, end with a line holding just a JSON object, \
 {"command": "<the command, with its arguments, without the colon>"}, \
@@ -138,8 +154,12 @@ def command() -> list[str]:
 def meta(model: str) -> dict[str, Any]:
     """session/new's _meta for claude-agent-acp: Claude's system prompt and
     `model`, with no tools, none of your Claude Code settings, and nothing
-    saved among your Claude Code sessions."""
-    options = {"tools": [], "settingSources": [], "model": model, "persistSession": False}
+    saved among your Claude Code sessions. It runs as `claude --name
+    hill-ops/strip`, so other Claude sessions list it as the strip's."""
+    options = {
+        "tools": [], "settingSources": [], "model": model, "persistSession": False,
+        "extraArgs": {"name": NAME},
+    }
     return {"systemPrompt": SYSTEM, "claudeCode": {"options": options}}
 
 
@@ -399,6 +419,8 @@ def _overview_lines(app: str, overview: dict) -> list[str]:
     """An app's overview as Claude reads it: a line each, with its id."""
     title = str(overview.get("title") or "Overview")
     lines = [f"\n{app}'s {title}, the panel's first tab, as it is now ({overview.get('where') or ''}):"]
+    if overview.get("focus"):
+        lines.append(f"Their focus: {' '.join(str(overview['focus']).split())}")
     for line in overview.get("lines") or []:
         if not isinstance(line, dict) or not line.get("id") or line.get("separator"):
             continue

@@ -164,6 +164,27 @@ def test_one_of_another_name_puts_the_one_there_out_of_sight(lab):
     assert layout.side["claude"][1] not in (first, second) and second not in everywhere(tmux)  # it changed
 
 
+def size(tmux, pane):
+    return tuple(map(int, tmux.run("display", "-p", "-t", pane, "#{pane_width} #{pane_height}").split()))
+
+
+def test_one_out_of_sight_keeps_its_size(lab):
+    # A program that rewraps its lines at another width, as claude does,
+    # can lose its place in them (hill work/076).
+    tmux, layout = lab
+    layout.set_side(Side("preview", SLEEP), Side("024", SLEEP))
+    first = layout.side["claude"][1]
+    layout.set_side(Side("preview", SLEEP), Side("022", SLEEP))  # swapped out of sight
+    second = layout.side["claude"][1]
+    assert size(tmux, first) == (60, 48)
+    layout.claude_shown = False
+    layout.arrange()  # broken out of sight
+    assert size(tmux, second) == (60, 48)
+    layout.claude_shown = True
+    layout.arrange()
+    assert size(tmux, second) == (60, 48)
+
+
 def test_panes_end_stops_them_out_of_sight_or_shown(lab):
     tmux, layout = lab
     layout.set_side(None, Side("024", SLEEP))

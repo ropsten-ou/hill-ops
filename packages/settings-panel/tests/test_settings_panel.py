@@ -177,6 +177,90 @@ def test_a_subclass_adds_widgets_under_the_settings(files):
     assert editor(files) == {"ft:markdown": {"softwrap": True}}  # nothing changed
 
 
+class Beside(WithInput):
+    """WithInput, the input beside the settings, 40 columns wide; → past
+    the settings goes to it."""
+
+    AUTO_FOCUS = ""
+
+    def on_mount(self) -> None:
+        self.beside(40)
+
+    def beyond(self, direction: str) -> None:
+        if direction in ("down", "right"):
+            self.query_one("#ask").focus()
+
+
+def lay_out(files, size, *keys, then=None):
+    """Run Beside at `size`, press `keys`, then `then(pilot)`, and report
+    where the settings, the input and the border are, and what has the focus."""
+    result = {}
+
+    async def go():
+        app = Demo(files, True, None, Beside)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            for key in keys:
+                await pilot.press(key)
+                await pilot.pause()
+            if then is not None:
+                await then(pilot)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = app.screen
+            result["beside"] = screen.is_beside
+            result["regions"] = {w.id: tuple(w.region) for w in screen.query("#panel, #side, #divider, #ask")}
+            result["focused"] = screen.focused.id if screen.focused is not None else None
+            result["cols"] = screen.cols
+            result["side_columns"] = screen.side_columns
+
+    asyncio.run(go())
+    return result
+
+
+def test_beside_puts_the_widgets_on_the_right_at_full_height(files):
+    result = lay_out(files, (120, 24))
+    assert result["beside"]
+    panel, side, divider = (result["regions"][k] for k in ("panel", "side", "divider"))
+    assert side[2] == 40 and side[0] == 120 - 40  # the right 40 columns
+    assert divider[0] == 120 - 41 and divider[2] == 1  # the border just left of them
+    assert panel[0] == 0 and panel[2] == 120 - 41  # the settings take the rest
+    assert side[3] == panel[3] == 22  # both at the panel's full height, over the keys
+    assert result["regions"]["ask"][1] + result["regions"]["ask"][3] == 23  # the input at the bottom
+    assert result["cols"] == (120 - 41 - 2) // 22  # the tiles fit the narrower settings
+
+
+def test_under_100_columns_the_widgets_go_under_the_settings(files):
+    result = lay_out(files, (99, 24))
+    assert not result["beside"] and result["side_columns"] == 40
+    panel, side = result["regions"]["panel"], result["regions"]["side"]
+    assert side[1] >= panel[1] + panel[3] and side[2] == 99  # under them, across
+    assert result["regions"]["divider"][2] == 0  # no border
+
+
+def test_right_from_a_rows_last_tile_crosses_beside(files):
+    assert lay_out(files, (120, 24), "right")["focused"] is None  # a tile to its right: it moves there
+    assert lay_out(files, (120, 24), "right", "right", "right")["focused"] == "ask"  # 3 a row: the last crosses
+    assert lay_out(files, (99, 24), "right", "right", "right", "right")["focused"] is None  # under: no crossing
+
+
+def test_dragging_the_border_sets_the_width(files):
+    async def drag(pilot):
+        await pilot.mouse_down("#divider")
+        await pilot.hover(offset=(69, 5))
+        await pilot.mouse_up(offset=(69, 5))
+
+    result = lay_out(files, (120, 24), then=drag)
+    assert result["side_columns"] == 50 and result["regions"]["side"][2] == 50
+    assert result["regions"]["divider"][0] == 69
+
+    async def too_far(pilot):
+        await pilot.mouse_down("#divider")
+        await pilot.mouse_up(offset=(5, 5))
+
+    assert lay_out(files, (120, 24), then=too_far)["regions"]["side"][2] == 120 - 1 - 24  # the settings keep their room
+
+
 def test_close_keys(files):
     assert drive(files)["open"]
     assert not drive(files, "escape")["open"]
@@ -207,24 +291,25 @@ def test_opens_on_the_start_group(files):
 class WithListing(App):
     """A Listing of lines to pick from, then a group of settings."""
 
-    def __init__(self, files, entries):
+    def __init__(self, files, entries, selected=""):
         super().__init__()
         self.prefs = JsonStore(files / "prefs.json")
-        self.picked = []
-        self.listing = Listing("due", "Due", "work items due", entries, self.picked.append, verb="select", empty="Nothing due.")
+        self.picked, self.moved = [], []
+        self.listing = Listing("due", "Due", "work items due", entries, self.picked.append, verb="select", empty="Nothing due.",
+                               on_move=self.moved.append, selected=selected)
         self.groups = [self.listing, Group("panel", "Panel", "prefs.json", self.prefs, panel_settings())]
 
     def on_mount(self) -> None:
         self.push_screen(SettingsScreen(self.groups, self.prefs))
 
 
-def pick(files, entries, *keys, then=None):
+def pick(files, entries, *keys, then=None, selected=""):
     """Run a panel with a Listing, press `keys`, call `then(screen)` if
     given, and report what it shows and what was picked."""
     result = {}
 
     async def go():
-        app = WithListing(files, entries)
+        app = WithListing(files, entries, selected)
         async with app.run_test(size=(100, 36)) as pilot:
             await pilot.pause()
             for key in keys:
@@ -235,6 +320,7 @@ def pick(files, entries, *keys, then=None):
                 await app.workers.wait_for_complete()
                 await pilot.pause()
             result["picked"] = [e.id for e in app.picked]
+            result["moved"] = [e.id for e in app.moved]
             result["help"] = str(app.screen.query_one("#help").render())
             result["keys"] = str(app.screen.query_one("#settings-keys").render())
             result["rows"] = [str(w.render()) for w in app.screen.query("#body .row")]
@@ -269,6 +355,26 @@ def test_an_empty_listing_says_so(files):
     result = pick(files, [], "enter")
     assert result["picked"] == []
     assert result["rows"] == ["Nothing due."]
+
+
+def test_moving_in_a_listing_calls_on_move_but_select_entry_does_not(files):
+    found = []
+
+    def move(screen):
+        screen.item_clicked(0)  # a click on another line moves there
+        found.append(screen.select_entry("due", "b"))
+        found.append(screen.select_entry("due", "no such line"))
+
+    result = pick(files, LINES, "down", "down", "up", then=move)
+    assert result["moved"] == ["b", "c", "b", "a"]
+    assert result["picked"] == []
+    assert result["selected"] == "b"  # select_entry moved it, unheard
+    assert found == [True, False]
+
+
+def test_a_listing_starts_on_its_selected_line(files):
+    assert pick(files, LINES, selected="c")["selected"] == "c"
+    assert pick(files, LINES, selected="gone")["selected"] == "a"
 
 
 def test_new_lines_keep_the_selected_one(files):
@@ -318,3 +424,68 @@ def test_a_separator_draws_across_the_list_and_is_never_selected(files):
     assert result["narrow"][1] < result["wide"][1]
     assert (result["down"], result["past"], result["clicked"], result["up"]) == ("b", "b", "b", "a")
     assert result["first"] == "c" and result["picked"] == ["c"]
+
+
+def test_up_from_the_first_row_goes_to_the_tabs_where_arrows_switch_group(files):
+    result = drive(files, "up", "right")
+    assert result["group"] == "tool"
+    assert not editor(files).get("keymenu")  # nothing changed on the way
+    assert drive(files, "up", "left")["group"] == "panel"  # around from the first
+    # ↓ goes back to the settings, where ←→ move again.
+    result = drive(files, "up", "right", "down", "enter")
+    assert result["group"] == "tool"
+    assert "tree" in (files / "tool.toml").read_text()
+
+
+def test_up_only_from_the_first_row(files):
+    # Second row of tiles: ↑ goes to the first row, not the tabs.
+    drive(files, "right", "down", "up", "enter")
+    assert editor(files)["softwrap"] is True
+
+
+def test_in_a_list_up_from_the_first_setting_goes_to_the_tabs(files):
+    drive(files, "v")  # the editor group as a list
+    result = drive(files, "down", "up", "up", "right")
+    assert result["group"] == "tool"
+
+
+def test_ret_on_the_tabs_goes_to_the_settings(files):
+    result = drive(files, "up", "enter", "enter")
+    assert result["group"] == "editor"
+    assert editor(files)["keymenu"] is True  # the second Ret changed it
+
+
+def test_tabs_below_are_reached_from_the_last_row(files):
+    (files / "prefs.json").write_text(json.dumps({"tabs": "bottom"}))
+    assert drive(files, "up", "right")["group"] == "editor"  # nothing above
+    assert drive(files, "down", "down", "right")["group"] == "tool"  # 4 tiles a row: 7 make two rows
+
+
+def test_a_listing_reaches_the_tabs_from_its_first_line(files):
+    result = pick(files, LINES, "down", "up", "up", "right")
+    assert result["picked"] == []
+    assert "←→  group" in result["keys"]
+
+
+def test_a_group_added_while_open(files):
+    def add(screen):
+        screen.add_group(Listing("late", "Late", "came late", LINES, lambda e: None))
+
+    result = pick(files, LINES, then=add)
+    assert result["rows"] == ["first line", "second line", "third line"]  # the group shown stays
+
+    result = {}
+
+    async def go():
+        app = WithListing(files, LINES)
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.pause()
+            app.screen.add_group(Listing("late", "Late", "came late", [Entry("late line")], lambda e: None), show=True)
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            result["group"] = app.screen.group.id
+            result["tabs"] = [str(t.render()) for t in app.screen.query(".tab")]
+
+    asyncio.run(go())
+    assert result["group"] == "late"
+    assert result["tabs"] == ["1 Late", "2 Due", "3 Panel"]

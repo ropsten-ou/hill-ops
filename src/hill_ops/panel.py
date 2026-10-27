@@ -1,7 +1,8 @@
 """hill-ops's strip: the pane under the app, or under the panes it runs beside
 it. It shows the app-wide keys of the app in the pane with the focus, and
 grows, when asked, into the panel, which holds the settings with one line
-under them for the app's commands and for Claude, or the app's help, or
+beside them, or under them in a narrow strip, for the app's commands and
+for Claude, or the app's help, or
 its key tree (see keytree.py), or holds a question from the app; then it shrinks back. An app can send
 an overview, lines to pick from, which the panel shows as its first tab. Claude offers tips on
 the panel's tip line, and on the strip's line once a session, and answers
@@ -45,10 +46,10 @@ from hill_client import SOCKET, Hover, copy
 from . import clock
 from .claude import Answer, Context, command, meta, parse_answer, parse_tip, question_prompt, shown, tip_prompt
 from .events import SETTING as EVENT_LOG_KEY
-from .events import EventLog, command_words, is_on
+from .events import EventLog, command_words, is_on, used_words
 from .hub import Hub, Peer
 from .index import AppDocs, Found, build, remember, remembered
-from .layout import APP_WIDTH, CLAUDE_WIDTH, PANEL_HEIGHT, SESSION, Layout, Side, Tmux, window_size
+from .layout import APP_WIDTH, CLAUDE_WIDTH, PANEL_CLAUDE, PANEL_HEIGHT, PANEL_SHARES, SESSION, Layout, Side, Tmux, nearest, window_size
 from .instances import INSTANCE
 from .paths import config_home
 from .profiles import ProfileError, app_theme, known, register
@@ -70,7 +71,8 @@ STRIP_HELP = [
     ("key tree", "a key goes down a group or runs its command, as a click on it does; Bksp goes up a level"),
     (":set :toggle", "panel's line: change a setting to a value, or to its next one, GROUP.KEY completed with Tab"),
     ("Tab", "panel's line, after \":\": complete the highlighted command"),
-    ("↑ ↓", "panel's line, after \":\": pick a command; else between the settings and the line"),
+    ("↑ ↓", "panel's line, after \":\": pick a command; else between the settings, the tabs and the line"),
+    ("← →", "panel, on the tabs (↑ from the first row): switch tab"),
     ("Ret", "panel's line: run the command, ask Claude, or take what it offers; question: answer it"),
     ("PgUp PgDn", "panel: scroll Claude's answer"),
     ("drag a border", "resize the panes beside it; the widths snap to Layout's steps, and are kept"),
@@ -102,6 +104,15 @@ CLOCK = Setting(
     "On a narrow strip it goes before the app's keys do.",
     [clock.LOCALE, clock.H12, clock.H24, clock.OFF], clock.LOCALE,
 )
+OPEN_AT_START = Setting(
+    ("open_at_start",), "Open at start",
+    "Open the panel as hill-ops starts, on the app's overview, the app keeping the focus; "
+    "or keep the strip to one row until it's asked for.",
+    OFF_ON, True,
+)
+START_WAIT = 3.0
+"""Seconds to wait for the app's hello before opening the panel at start
+anyway, for an app that never says hello."""
 TIP_AFTER = 120.0
 """Seconds from the first hello to the tip offered once a session on the
 strip's line."""
@@ -117,6 +128,8 @@ SETTLE = 0.3
 pane that has gone, or a border dragged."""
 RESIZE_SETTLE = 2.0
 """Seconds a new size of the window must last for the event log to have it."""
+USED_SETTLE = 2.0
+"""Seconds after an app's last `used` for the run of them to go in the log."""
 RESIZE_CHANGE = 0.2
 """How much the window's width or height must change, as a share, for
 Claude to offer a tip about the layout: another monitor, or maximized."""
@@ -145,7 +158,7 @@ def settings_groups(
     return [group for _, group in groups], notes
 
 
-LAYOUT = [APP_WIDTH, CLAUDE_WIDTH, PANEL_HEIGHT]
+LAYOUT = [APP_WIDTH, CLAUDE_WIDTH, PANEL_HEIGHT, PANEL_CLAUDE]
 """The Layout group's settings, which each instance keeps of its own."""
 
 
@@ -164,7 +177,7 @@ def hill_groups(prefs: JsonStore) -> list[Group]:
     _, tabs = panel_settings()
     return [
         Group("layout", "Layout", "hill-ops · applies right away" + (" · this instance" if isinstance(prefs, OverlayStore) else ""), prefs, LAYOUT),
-        Group("hill", "Hill", "hill-ops · applies right away", prefs, [tabs, CLOCK, EVENT_LOG, TIPS, MODEL]),
+        Group("hill", "Hill", "hill-ops · applies right away", prefs, [OPEN_AT_START, tabs, CLOCK, EVENT_LOG, TIPS, MODEL]),
     ]
 
 
@@ -238,10 +251,13 @@ def find_setting(line: str, groups: list[Group]) -> tuple[Group, Setting, Any] |
     return f"no setting {name}" if name else f"{verb} what? {'SETTING VALUE' if verb == 'set' else 'SETTING'}, completed with Tab"
 
 
-def overview_listing(peer: Peer, pick: Callable[[Peer, Entry], None]) -> Listing | None:
+def overview_listing(
+    peer: Peer, pick: Callable[[Peer, Entry], None], move: Callable[[Peer, Entry], None] | None = None,
+) -> Listing | None:
     """The app's overview as a tab of the panel, if it sent one: its lines,
-    each `{id, text, help}`, the text a string or `[text, style]` spans;
-    `pick(peer, entry)` hears each line picked."""
+    each `{id, text, help}`, the text a string or `[text, style]` spans,
+    the cursor on the line the app selected; `pick(peer, entry)` hears each
+    line picked, and `move(peer, entry)` each line the cursor moves to."""
     if peer.overview is None:
         return None
     overview = peer.overview
@@ -249,6 +265,7 @@ def overview_listing(peer: Peer, pick: Callable[[Peer, Entry], None]) -> Listing
         f"{peer.app}:overview", str(overview.get("title") or "Overview"), str(overview.get("where") or f"{peer.app}'s overview"),
         overview_entries(overview), lambda entry: pick(peer, entry), verb=str(overview.get("verb") or "open"),
         empty=str(overview.get("empty") or "Nothing here."),
+        on_move=(lambda entry: move(peer, entry)) if move is not None else None, selected=peer.overview_selected,
     )
 
 
@@ -345,6 +362,8 @@ class Panel(App):
         """hill-ops's window, as tmux names it ("@0")."""
         self.window_seen: tuple[int, int] | None = None
         """The window's size, as last seen."""
+        self.layout_seen: list[str] | None = None
+        """The window's layout, as tmux last reported it."""
         self.size_logged: tuple[int, int] | None = None
         """The window's size, as the event log has it."""
         self.size_tipped: tuple[int, int] | None = None
@@ -353,6 +372,7 @@ class Panel(App):
         self.resize_tip_at: float | None = None
         self.settle_timer: Any = None
         self.resize_timer: Any = None
+        self.used_timer: Any = None
         self.prefs = hill_prefs()
         self.notes: list[str] = []
         self.showing: Callable[[], None] | None = None
@@ -384,6 +404,11 @@ class Panel(App):
         """What the strip last told tmux of keeping the focus (@hill-keep)."""
         self.indexed_for: tuple | None = None
         """The apps on the channel when the open panel's search was made."""
+        self.started = False
+        """Whether the panel has been opened at start, or is past it."""
+        self.untouched = False
+        """Whether the panel opened at start and hasn't had the focus yet: an
+        overview that comes then is the tab it shows."""
         self.command_only = False
         """Whether the panel opened as the app's command line (`:`): it
         keeps the focus, as the help does, and closes once its command has
@@ -400,8 +425,10 @@ class Panel(App):
         if self.layout is not None:
             self.apply_layout()
             self.run_worker(self.watch(), exit_on_error=False)
+            self.set_timer(START_WAIT, self.open_at_start)
 
     async def on_unmount(self) -> None:
+        self.event_log.flush()
         await self.hub.stop()
         if self.agent is not None:
             await self.agent.stop()
@@ -428,9 +455,11 @@ class Panel(App):
                 panel.set_index(self.search_index())
 
     def tick(self) -> None:
-        """Show the time, and again on the next minute."""
-        self.show_clock()
-        self.set_timer(clock.to_next_minute(), self.tick)
+        """Show the time, and again on the next minute, while the strip is
+        there: the minute can turn as the panel closes, after it has gone."""
+        if self.query("#strip"):
+            self.show_clock()
+            self.set_timer(clock.to_next_minute(), self.tick)
 
     def show_clock(self) -> None:
         self.query_one("#strip", Keyline).set_right(clock.clock_text(self.pref(CLOCK)))
@@ -471,6 +500,7 @@ class Panel(App):
         for problem in problems:
             self.note(f"{peer.app}'s key tree: {problem}")
         remember(AppDocs(peer.app, peer.keys, peer.commands, peer.help, peer.tree))
+        self.open_at_start()
         if not self.tip_planned:
             self.tip_planned = True
             self.set_timer(TIP_AFTER, lambda: self.when_free(self.offer_tip))
@@ -495,9 +525,15 @@ class Panel(App):
         self.theme = next((t for t in themes if t in self.available_themes), DEFAULT_THEME)
 
     def report(self, peer: Peer, method: str, params: dict) -> None:
-        """An app's error, for the log only: the app shows it itself."""
+        """An app's error, for the log only: the app shows it itself; or its
+        own key or click, which a run of the same ends USED_SETTLE after."""
         if method == "error":
             self.record("error", peer.app, what=str(params.get("what") or "")[:ERROR_LENGTH])
+        elif method == "used" and (words := used_words(params, [section[0] for section in peer.help])):
+            self.event_log.use(peer.app, **words)
+            if self.used_timer is not None:
+                self.used_timer.stop()
+            self.used_timer = self.set_timer(USED_SETTLE, self.event_log.flush)
 
     def action_remote(self, action: str) -> None:
         """A hint was clicked. hill-ops runs its own (hill.settings, hill.help,
@@ -542,6 +578,8 @@ class Panel(App):
             self.open_over(peer, params)
         elif method == "overview":
             self.set_overview(peer, params)
+        elif method == "overview.select":
+            self.overview_select(peer, str(params.get("id") or ""))
 
     @property
     def busy(self) -> bool:
@@ -557,12 +595,14 @@ class Panel(App):
         else:
             open_it()
 
-    def grow(self, rows: int, show: Callable[[], None]) -> None:
-        """Grow the strip to `rows`, take the focus, then `show` what it holds."""
+    def grow(self, rows: int, show: Callable[[], None], focus: bool = True) -> None:
+        """Grow the strip to `rows`, take the focus unless not `focus`, then
+        `show` what it holds."""
         self.showing = show
         self.keep_focus()
         self.resize_pane(rows)
-        self.tmux.run("select-pane", "-t", self.pane)
+        if focus:
+            self.tmux.run("select-pane", "-t", self.pane)
         if self.size.height == rows:
             self.show_now()  # already that tall: no resize will come
         else:
@@ -612,6 +652,8 @@ class Panel(App):
             self.screen.dismiss(None)
 
     def watch_app_focus(self, focus: bool) -> None:
+        if focus:
+            self.untouched = False
         # The CSS lights the panel's background (App:focus), and this its keys.
         for screen in self.screen_stack:
             screen.query(FOCUS_KEYS).set_class(focus, "-active")
@@ -677,6 +719,39 @@ class Panel(App):
         self.layout.claude_shown = claude != "off"
         self.layout.claude_width = CLAUDE_WIDTH.default if claude == "off" else claude
         self.layout.arrange()
+        self.split_panel()
+
+    def claude_columns(self, width: int) -> int:
+        """How wide Claude's side of a panel `width` wide is: under the Claude
+        pane (Layout → Claude's side: aligned), half the panel without one,
+        or the share of the panel it says."""
+        share = self.pref(PANEL_CLAUDE)
+        if share != "aligned":
+            return round(width * int(share.rstrip("%")) / 100)
+        columns = self.layout.claude_columns() if self.layout is not None else None
+        return columns or width // 2
+
+    def split_panel(self) -> None:
+        """The open panel puts Claude's side where it belongs now, such as
+        once the Claude pane has changed width."""
+        if (panel := self.panel()) is not None:
+            panel.split_again()
+
+    def panel_dragged(self, columns: int, width: int) -> None:
+        """The border between the panel's settings and Claude was dragged:
+        Claude's side keeps the share of the panel nearest to `columns` of
+        `width`, as Layout → Claude's side."""
+        value = nearest(columns / width, PANEL_SHARES) if width > 0 else PANEL_CLAUDE.default
+        if value != self.pref(PANEL_CLAUDE):
+            try:
+                self.prefs.set(PANEL_CLAUDE.key, value, PANEL_CLAUDE.default)
+            except (StoreError, OSError) as e:
+                self.note(f"Not saved: {e}")
+            else:
+                self.record("settings.changed", "hill", group="layout", key=list(PANEL_CLAUDE.key), value=value, by="drag")
+                if (panel := self.panel()) is not None:
+                    panel.run_worker(panel.show_setting("layout", PANEL_CLAUDE.key), exclusive=True)
+        self.split_panel()
 
     def set_side(self, peer: Peer, params: dict) -> None:
         """An app asked to run programs beside it, or no longer to."""
@@ -750,7 +825,11 @@ class Panel(App):
             if name == "%window-pane-changed" and args[:1] == [self.window] and len(args) > 1:
                 self.focus_changed(args[1])
             elif name == "%layout-change" and args[:1] == [self.window] and len(args) > 1:
-                self.layout_changed(args[1])
+                # tmux reports a resize that changes nothing too, such as
+                # settle's own: answering it would settle again, for ever.
+                if args[1:] != self.layout_seen:
+                    self.layout_seen = args[1:]
+                    self.layout_changed(args[1])
             elif name == "%exit":
                 break
 
@@ -773,6 +852,7 @@ class Panel(App):
             known, self.window_seen = self.window_seen, size
             if known is not None:
                 self.window_resized()
+        self.split_panel()
         if self.settle_timer is not None:
             self.settle_timer.stop()
         self.settle_timer = self.set_timer(SETTLE, self.settle)
@@ -835,20 +915,28 @@ class Panel(App):
             return  # tmux didn't answer
         for name in self.layout.forget(panes):
             self.note(f"{name} has stopped")
-        state = self.tmux.run("display", "-p", "-t", SESSION, "#{window_width} #{window_height} #{window_zoomed_flag} #{@hill-dragging}").split()
-        if state[3:] == ["1"]:
+        # The window's size and the panes' in one command: read apart, a
+        # window growing between the two looks like a dragged border.
+        rows = self.tmux.run(
+            "list-panes", "-t", SESSION, "-F",
+            "#{pane_id} #{pane_width} #{pane_height} #{window_width} #{window_height} #{window_zoomed_flag} #{@hill-dragging}",
+        ).splitlines()
+        state = [row.split() for row in rows if len(row.split()) >= 6 and all(n.isdigit() for n in row.split()[1:5])]
+        if not state:
+            return
+        if state[0][6:] == ["1"]:
             self.settle_timer = self.set_timer(SETTLE, self.settle)  # still dragging
-        elif len(state) >= 3 and state[2] != "1" and state[0].isdigit() and state[1].isdigit():
-            self.snap(int(state[0]), int(state[1]))
+        elif state[0][5] != "1":
+            sizes = {row[0]: (int(row[1]), int(row[2])) for row in state}
+            self.snap(sizes, int(state[0][3]), int(state[0][4]))
 
-    def snap(self, width: int, height: int) -> None:
+    def snap(self, sizes: dict[str, tuple[int, int]], width: int, height: int) -> None:
         """Take what a dragged border did as settings, snapped to their
         steps: the app's and the Claude pane's widths, and the panel's
         height, if it's open; then size the panes as the settings say. A
-        strip on its line goes back to it."""
+        strip on its line goes back to it. `sizes` are the panes' (width,
+        height), and `width` and `height` the window's, read together."""
         assert self.layout is not None
-        rows = self.tmux.run("list-panes", "-t", SESSION, "-F", "#{pane_id} #{pane_width} #{pane_height}").splitlines()
-        sizes = {pane: (int(w), int(h)) for pane, w, h in (row.split() for row in rows if len(row.split()) == 3)}
         changes = self.layout.dragged(sizes, width)
         grown = isinstance(self.screen, (PanelScreen, HelpScreen))
         strip = sizes.get(self.pane, (0, self.rows))[1]
@@ -872,14 +960,29 @@ class Panel(App):
 
     # -- what the strip holds --
 
-    def open_panel(self, group: str | None = None, ask_first: bool = False, command: str | None = None) -> None:
+    def open_at_start(self) -> None:
+        """At the app's hello, or once it has had time to say it: the panel,
+        open on the overview, or the first group, the app keeping the focus
+        (Hill → Open at start). Once only."""
+        if self.started:
+            return
+        self.started = True
+        if self.pref(OPEN_AT_START) and self.panel() is None:
+            self.when_free(lambda: self.open_panel(at_start=True))
+
+    def open_panel(
+        self, group: str | None = None, ask_first: bool = False, command: str | None = None, at_start: bool = False,
+    ) -> None:
         """The panel: the settings of every known app, open on `group`, with
-        the line for commands and Claude under them; `ask_first` puts the
+        the line for commands and Claude beside them; `ask_first` puts the
         focus on that line, and `command` types ":" and it there, for the
         app's command line, which closes the panel once it has run. If it's
         open, it gets the focus: on the line, or on the settings, on
-        `group`."""
+        `group`. `at_start` opens it as hill-ops starts, the app keeping the
+        focus."""
         if (panel := self.panel()) is not None:
+            if at_start:
+                return
             self.tmux.run("select-pane", "-t", self.pane)
             if command is not None:
                 line = panel.query_one("#input", Input)
@@ -892,6 +995,8 @@ class Panel(App):
             return
         if command is not None:
             self.record("command.open")
+        elif at_start:
+            self.record("settings.open", at_start=True)
         elif ask_first:
             self.record("claude.open", about=None, group=group)
         else:
@@ -906,40 +1011,67 @@ class Panel(App):
             )
             for text in notes:
                 self.note(text)
-            overviews = [o for p in self.hub.stack if (o := overview_listing(p, self.overview_picked)) is not None]
+            overviews = [o for p in self.hub.stack
+                         if (o := overview_listing(p, self.overview_picked, self.overview_moved)) is not None]
             panel = PanelScreen(
                 [*overviews, *groups], self.prefs, self.talk, peer.app if peer else "hill", self.ask_question, self.take_offer,
                 start=group, ask_first=ask_first or command is not None, commands=self.line_commands(peer, groups),
                 run=self.run_command, text=f":{command}" if command is not None else "",
-                index=self.search_index(), go=self.take_found,
+                index=self.search_index(), go=self.take_found, split=self.claude_columns, dragged=self.panel_dragged,
             )
             self.command_only = command is not None
             self.indexed_for = (peer.app if peer else None, *(p.app for p in self.hub.stack))
             self.push_screen(panel, self.panel_closed)
             self.serve_tip(panel)
+            if at_start:
+                self.untouched = True
+                self.app_focus = not self.in_app()
 
-        self.grow(self.zoom_rows(), show)
+        self.grow(self.zoom_rows(), show, focus=not at_start)
 
     def panel_closed(self, _result: Any = None) -> None:
         """The panel closed: your question and its answer go with it, unless
         the answer is still coming, and the tip is what Claude said last."""
         if not any(said.waiting for said in self.talk.said):
             self.talk.said, self.talk.last = [], self.talk.tip
-        self.command_only = False
+        self.command_only = self.untouched = False
         self.shrink()
 
     def set_overview(self, peer: Peer, params: dict) -> None:
         """An app sent its overview: the panel shows it as its first tab,
-        from the next time it opens, and at once if it shows it already."""
+        from the next time it opens, and at once if it's open: new lines,
+        or a new tab, shown if the panel opened at start and hasn't been
+        used yet."""
         peer.overview = params
+        if (panel := self.panel()) is None:
+            return
+        id = f"{peer.app}:overview"
+        if any(g.id == id for g in panel.groups):
+            panel.show_entries(id, overview_entries(params))
+        elif (listing := overview_listing(peer, self.overview_picked, self.overview_moved)) is not None:
+            at = sum(isinstance(g, Listing) and g.id.endswith(":overview") for g in panel.groups)
+            panel.add_group(listing, at, show=self.untouched)
+
+    def overview_select(self, peer: Peer, id: str) -> None:
+        """The app selected the item of a line of its overview: the panel
+        opens on that line, and, open, puts its cursor there, unless the
+        overview has no such line. The app doesn't hear of it back."""
+        peer.overview_selected = id
         if (panel := self.panel()) is not None:
-            panel.show_entries(f"{peer.app}:overview", overview_entries(params))
+            panel.select_entry(f"{peer.app}:overview", id)
 
     def overview_picked(self, peer: Peer, entry: Entry) -> None:
         """A line of an app's overview was picked: the app hears its id,
         the log only that one was."""
         self.record("overview.pick", peer.app)
         self.hub.reply(peer, "overview.pick", id=entry.id)
+
+    def overview_moved(self, peer: Peer, entry: Entry) -> None:
+        """The cursor moved to a line of an app's overview: the app hears its
+        id, to select it too; the log doesn't, a move being no choice."""
+        peer.overview_selected = entry.id
+        if entry.id:
+            self.hub.reply(peer, "overview.cursor", id=entry.id)
 
     def open_help(self, peer: Peer | None, section: str | None = None, closed: Callable[[Any], None] | None = None) -> None:
         """The app's help, open on `section`; `closed` hears when it closes,
@@ -1100,6 +1232,8 @@ class Panel(App):
             self.resize_pane(self.zoom_rows())
         elif setting.key in (APP_WIDTH.key, CLAUDE_WIDTH.key):
             self.apply_layout()
+        elif setting.key == PANEL_CLAUDE.key:
+            self.split_panel()
         elif setting.key == MODEL.key and self.agent is not None:
             agent, self.agent = self.agent, None  # the next tip or question starts Claude with the new model
             self.run_worker(agent.stop())

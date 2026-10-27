@@ -71,7 +71,9 @@ hill-ops along). The import is `hill_ops`.
 `bin/shim` runs the command its link is named after from hill-ops's own
 `.venv`, after `uv sync` has brought `.venv` in line with `uv.lock`, so a
 changed dependency is installed at the next start; a `uv tool install` copy
-doesn't update.
+doesn't update. It finds uv on PATH, else in `~/.local/bin` or
+`/opt/homebrew/bin`, so the sync runs also where PATH lacks them: over
+non-interactive ssh, in a tmux server started from it, under systemd.
 
 Inside hill-ops, `hill-ops COMMAND` just runs COMMAND, so an app can start itself
 in hill-ops without looping; so does hill-ops without a terminal or without tmux.
@@ -161,8 +163,21 @@ narrow strip it goes before any of the app's keys does. The locale's format
 is LC_TIME's: on macOS every locale writes the time 24-hour, whatever the
 system's setting, so 12-hour is there for that.
 
-**The panel** holds the settings, with one line under them for the app's
-commands and for Claude. Opening the
+**The panel** holds the settings on the left, and Claude on the right,
+with its line for the app's commands and for Claude; both take the panel's
+full height, so a long answer has room. Claude's side lines up under the
+Claude pane, when the app runs one beside it (see Panes beside the app),
+and follows it as its width changes; without one it takes half the panel.
+Dragging the border between the sides gives Claude a share of the panel
+of its own instead, snapped to 5% and kept as Layout → Claude's side,
+which no longer follows the Claude pane; setting it back to aligned does.
+Under 100 columns, Claude goes under the settings, across. It opens as hill-ops starts, once the app has said
+hello (or after a few seconds, for an app that never does), on its overview
+or its first group, and the app keeps the focus: the panel is there to
+read, and takes the focus as it does when you go back to it (below). An
+overview that comes after it opened is its first tab, and shown, until the
+panel has had the focus. Hill → Open at start off keeps the strip to its
+one line until the panel is asked for. Opening the
 settings, from the app or with a click, or the app's key for Claude, grows
 the strip to the panel height (Layout → Panel height: a quarter, a third or
 half of the window, at least 9 rows) and gives it the focus. The app gets
@@ -173,9 +188,15 @@ Group tabs can put the tabs below them instead), with the selected setting's des
 under them. An app that sends an overview (see The channel) has it as the
 panel's first tab, before the settings, and the panel opens on it unless
 the app asks for a group: lines to pick from, such as palace's work items
-that wait on you, kept current while the panel is open. ↑↓ move, and Ret,
+that wait on you, kept current while the panel is open. ↑ from the first
+row of settings or lines puts the cursor on the tabs (↓ from the last, with
+the tabs below), where ←→ switch tab, and ↓ or Ret go back. In the
+overview, ↑↓ move, and Ret,
 or a click on the selected line, picks it: the app hears which, and the
-panel stays open. Under the settings are Claude's tip line, which always has a
+panel stays open. The cursor and the app's selection follow each other:
+the app hears each line the cursor moves to, so palace's list selects the
+item at once, and when the app says what it selected, the cursor goes to
+its line, if the overview has one, and the panel opens there. Claude's side ends with its tip line, which always has a
 tip (see Claude in the strip), and the line for search, commands and
 Claude: what you type after `:` is a command, and anything else searches,
 then goes to Claude.
@@ -183,7 +204,9 @@ Your question and Claude's answer show above the tip.
 
 The panel opens with the focus on the settings, or, from the app's key for
 Claude, on the line to ask. ↓ from the last row of settings goes to the
-line, ↑ back, and a click on either does too. On the line, Ret (Return)
+line (through the tabs, when they're below), ↑ back, and a click on either
+does too; beside the settings, → from a row's last tile, or in the
+overview, goes to the line, and ← at its start back. On the line, Ret (Return)
 asks what you typed, and Claude's answer shows as it comes; when what
 Claude said last offers something, Ret on an empty line takes it. A click on
 the tip, or Alt-c, asks for another; a click on its offer (✓) takes it.
@@ -295,13 +318,15 @@ the window changes size, such as on another monitor, they apply again at
 once, so the panes keep their shares. Dragging a border with the mouse
 sets them too: once you let go, the width snaps to the nearest step (5% of
 the window) and is kept, as if set in the panel. Dragging the top of the
-open panel sets Layout → Panel height the same way. Each instance keeps
-its own Layout (see Instances).
+open panel sets Layout → Panel height the same way, and the panel's
+Claude, under the Claude pane, follows its width (see The strip). Each
+instance keeps its own Layout (see Instances).
 
 An app can run several programs for one place and show one at a time,
 such as a Claude session for each of palace's work items. hill-ops knows them
 by name: one of another name takes the place, and the one that was there
-keeps running out of sight; asking for that name again brings it back as
+keeps running out of sight, at the size it had shown, so it never
+rewraps its lines; asking for that name again brings it back as
 it was. Asking for a name with another command line starts it again. The
 app stops one with `panes.end`, out of sight or shown; one out of sight
 that exits on its own is forgotten without a note.
@@ -354,20 +379,30 @@ joins too. Messages are JSON-RPC notifications, one per line:
 | app | `ask {id, question, value}` | Ask this on the strip's line, with this answer typed |
 | app | `claude.open {group}` | My key for Claude was pressed: open the panel on this group, on the line to ask Claude |
 | app | `error {what}` | This went wrong, for the event log: a short phrase in my own words |
+| app | `used {action, by, part}` | One of my own keys was pressed, something clicked or the mouse wheel turned, for the event log: the action's name in my code, `by` `key`, `click` or `wheel`, and the section of my help it's in |
 | app | `panes {view, claude}` | Run these beside me (see Panes beside the app), each `{name, argv, cwd}`, or null for none; one already running stays, one that changed starts again, one of another name takes the place and the one there keeps running out of sight |
 | app | `panes.end {names}` | Stop the programs of these names that run beside me, out of sight or shown |
 | app | `over {name, argv, cwd}` | Run this over my side panes until it exits, such as an editor |
-| app | `overview {title, where, verb, empty, lines}` | My overview, for the panel's first tab, replacing the last one: its tab's name (`Overview`), what the lines are, what picking one does (`open`), what shows while there are none, and its lines as `{id, text, help}`, the text a string or `[text, style]` spans in Rich's styles; a line `{separator: true}` is a rule across the panel instead, which the cursor steps over and Claude doesn't see |
+| app | `overview {title, where, verb, empty, lines, focus}` | My overview, for the panel's first tab, replacing the last one: its tab's name (`Overview`), what the lines are, what picking one does (`open`), what shows while there are none, what the user is focused on, for Claude only (optional: palace's zoomed projects), and its lines as `{id, text, help}`, the text a string or `[text, style]` spans in Rich's styles; a line `{separator: true}` is a rule across the panel instead, which the cursor steps over and Claude doesn't see |
+| app | `overview.select {id}` | I selected the item of this line of my overview: open the panel on it, and, open, put its cursor there; nothing if the overview has no such line, and I don't hear of it back |
 | hill | `settings.changed {group, key, value}` | One of your settings changed: apply it |
 | hill | `run {action}` | One of your hints was clicked: run its action |
 | hill | `command {line}` | This was entered on the command line, or picked in the key tree: run it |
 | hill | `answer {id, value}` | The answer to your question, or null if it was cancelled |
 | hill | `over.done {status}` | What you ran over your side panes has exited, with this status |
 | hill | `overview.pick {id}` | This line of your overview was picked |
+| hill | `overview.cursor {id}` | The panel's cursor moved to this line of your overview, by ↑↓ or a click: select it too (never in the event log) |
 
 An app shows its own errors, so the strip only logs an `error`. Its `what`
 is the app's words, such as "push failed", with nothing of yours in it: not
 a note's title, a path or another program's message, which may name either.
+
+An app's keys don't reach the strip, so an app tells it what they did with
+`used`, for what the log can't see otherwise: not a hint clicked, a command
+or the key tree, which the strip logs itself. The `action` is a name as code
+writes it, such as `toggle_map` or `move(-7)`, with numbers at most for
+arguments, and the `part` one of the sections of the app's help; a `used`
+with anything else, which might be a title or what you typed, isn't logged.
 
 What an app sends counts once it has said hello. The app in the pane with
 the focus owns the strip: the one whose pane it is, or that runs it beside
@@ -459,7 +494,8 @@ what the strip does for them, never the text on screen or what you type: a
 command keeps its name, and its argument only when that's one of the
 choices the command lists; a question from the app keeps neither its
 wording, which can hold a note's title, nor its answer; a question you ask
-Claude keeps neither, nor Claude's answer.
+Claude keeps neither, nor Claude's answer; an app's own key keeps the name
+of what it did, never what on.
 
 Each line is a JSON object with the `time`, the `event`, the `app` it
 concerns, if any, and the event's own fields:
@@ -484,6 +520,7 @@ concerns, if any, and the event's own fields:
 | `close` | | what the strip showed closed, back to its line or to the panel |
 | `problem` | `text` | the strip showed a problem, such as a profile it can't read |
 | `error` | `what` | the app reported an error (see The channel) |
+| `used` | `action`, `by`, `part`, `times` | one of the app's own keys was pressed (`by` `key`), something in it clicked (`click`) or the mouse wheel turned over it (`wheel`), `times` times in a row, in this section of its help; written when another event or use comes, 2 seconds after the last, or as the strip ends, with the time of the first (see The channel) |
 | `panes` | `view`, `claude` | the app runs programs beside it: their names, or null |
 | `panes.end` | `names` | the app stops programs it ran beside it: their names |
 | `over` | `name` | the app runs a program over its side panes: its name, not its arguments |
@@ -516,7 +553,8 @@ one, and else offers to file one. It reads the event log of your last few
 sessions, the running app's keys, commands, help and README, the keys,
 commands and help of the other apps hill-ops knows, as they last said hello,
 the lines of its overview with their ids (palace's work items that want
-something, so Claude can offer a command on one), the open work items of
+something, then those in progress, so Claude can offer a command on one),
+the open work items of
 the projects it can file in (number, status, title and the start of the
 Goal), and every setting with its value and choices. It has no tools, so real work on what's in the app,
 such as a note or a work item, is for the Claude the app runs beside it
@@ -531,6 +569,13 @@ you there.
   before an answer comes, and the strip's line says when it has. The
   conversation lasts the session, so you can ask about an earlier answer,
   or a tip.
+- **What's next:** asked what to work on, Claude weighs the overview's
+  lines, what asks or waits on you before what's in progress, picks only
+  within the overview's focus when it says one (palace's zoom), names an
+  item, two at most, with why, and offers the app's command that selects
+  it (`select palace 058` in palace). The work happens in that item's own
+  session, which the app starts (`w` in palace), so a session keeps to
+  one item.
 - **Offers:** an answer or a tip may offer a setting to change, one of the
   app's commands to run, or a section of the help to open, and an answer a
   setting to show or a work item to file; Ret on an empty line takes it (a
@@ -577,7 +622,8 @@ running one names, the app's overview, the open work items and the
 settings, never the text on screen; your questions go to Claude, never to the log. It
 runs with no tools and none of your Claude Code settings, hooks or
 CLAUDE.md, isn't saved among your Claude Code sessions, and hill-ops turns down
-anything it asks for. A tip is a JSON object, and an answer's offer a JSON
+anything it asks for. Other Claude sessions on the machine list it as
+`hill-ops/strip` (`claude --name`), so none takes it for a project's. A tip is a JSON object, and an answer's offer a JSON
 object on its last line, which hill-ops checks before offering anything. An
 answer can take from a few seconds to half a minute; haiku is quicker.
 

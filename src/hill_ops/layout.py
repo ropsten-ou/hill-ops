@@ -47,6 +47,15 @@ CLAUDE_WIDTH = Setting(
     "How much of the window's width the Claude pane takes, on the right of the app's panes; off hides it.",
     ["off", *WIDTHS], "30%",
 )
+PANEL_SHARES = [f"{n}%" for n in range(25, 80, 5)]
+"""The shares of the panel Claude's side can take, once its border is dragged."""
+PANEL_CLAUDE = Setting(
+    ("layout", "panel_claude"), "Claude's side",
+    "How much of the panel's width Claude takes, on its right: aligned under the Claude pane "
+    "(half the panel without one), or a share of the panel, as dragging the border between them sets. "
+    "Under 100 columns Claude goes under the settings.",
+    ["aligned", *PANEL_SHARES], "aligned",
+)
 PANEL_HEIGHT = panel_settings()[0]
 """How much of the window's height the strip's panel takes: settings-panel's own setting."""
 
@@ -120,9 +129,10 @@ def share(width: Any, default: str) -> float:
     return int(text.rstrip("%")) / 100
 
 
-def nearest(fraction: float) -> str:
-    """The width setting nearest to `fraction` of the window."""
-    return min(WIDTHS, key=lambda w: abs(int(w.rstrip("%")) / 100 - fraction))
+def nearest(fraction: float, widths: list[str] = WIDTHS) -> str:
+    """The width setting nearest to `fraction` of the window, among
+    `widths` (shares such as "25%")."""
+    return min(widths, key=lambda w: abs(int(w.rstrip("%")) / 100 - fraction))
 
 
 def window_size(layout: str) -> tuple[int, int] | None:
@@ -281,10 +291,12 @@ class Layout:
 
     def _arrange(self, row: list[str]) -> None:
         if not row:
-            # The strip back under the app, across the window; then the row goes.
+            # The strip back under the app, across the window; then the row
+            # goes, each pane at the size it had beside the strip.
+            sizes = {pane: self._size(pane) for pane in self.row}
             self.tmux.run("join-pane", "-v", "-f", "-d", "-s", self.strip, "-t", self.app, "-l", str(self.rows))
             for pane in self.row:
-                self.tmux.run("break-pane", "-d", "-s", pane)
+                self._hide(pane, sizes[pane])
             self.row = []
             return
         current = list(self.row)
@@ -296,10 +308,10 @@ class Layout:
         elif not set(current) & set(row):
             # Nothing stays: the first new pane takes the first old one's
             # place, which leaves for the new one's window.
-            self.tmux.run("swap-pane", "-d", "-s", row[0], "-t", current[0])
+            self._hide(current[0], self._size(current[0]), "swap-pane", "-d", "-s", row[0], "-t", current[0])
             current[0] = row[0]
         for pane in [p for p in current if p not in row]:
-            self.tmux.run("break-pane", "-d", "-s", pane)
+            self._hide(pane, self._size(pane))
             current.remove(pane)
         for i, pane in enumerate(row):
             if pane in current:
@@ -313,6 +325,20 @@ class Layout:
                 self.tmux.run("join-pane", "-h", "-d", "-s", pane, "-t", left)
                 current.insert(current.index(left) + 1, pane)
         self.row = current
+
+    def _size(self, pane: str) -> tuple[str, str]:
+        """`pane`'s width and height, as tmux prints them; blanks if it has gone."""
+        width, _, height = self.tmux.run("display", "-p", "-t", pane, "#{pane_width} #{pane_height}").partition(" ")
+        return width, height
+
+    def _hide(self, pane: str, size: tuple[str, str], *how: str) -> None:
+        """Put `pane` out of sight, in a window of its own (`break-pane`, or
+        `how`), at `size`, the size it had shown: a program that rewraps its
+        lines at another width, as claude does, can lose its place in them
+        (hill work/076)."""
+        self.tmux.run(*(how or ("break-pane", "-d", "-s", pane)))
+        if all(size):
+            self.tmux.run("resize-window", "-t", pane, "-x", size[0], "-y", size[1])
 
     def relayout(self) -> list[str]:
         """The tmux commands that size the panes, for now and for the hook
@@ -352,6 +378,15 @@ class Layout:
             if pane in sizes and abs(sizes[pane][0] - int(width * share(value, str(setting.default)))) > 1:
                 return [(setting, nearest(sizes[pane][0] / width))]
         return []
+
+    def claude_columns(self) -> int | None:
+        """How wide the Claude pane is, when it shows above the strip right
+        of the view, so that the strip's Claude can sit under it; else None."""
+        claude = self.side.get("claude")
+        if claude is None or len(self.row) < 2 or self.row[-1] != claude[1]:
+            return None
+        width = self.tmux.run("display", "-p", "-t", claude[1], "#{pane_width}")
+        return int(width) if width.isdigit() else None
 
     def shown(self) -> set[str]:
         """The panes in the window: the app's, the strip, and those beside the app."""

@@ -7,6 +7,12 @@ root=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 # A command started from another project's .venv inherits its VIRTUAL_ENV,
 # which uv would warn about.
 unset VIRTUAL_ENV
-uv sync --project "$root" --inexact --quiet ||
+# uv is looked for where its installers put it too, for a PATH without
+# ~/.local/bin or Homebrew's: non-interactive ssh, a tmux server started from
+# it, systemd.
+uv=$(command -v uv) || for uv in "$HOME/.local/bin/uv" /opt/homebrew/bin/uv; do
+    [ -x "$uv" ] && break
+done
+"$uv" sync --project "$root" --inexact --quiet ||
     echo "$(basename "$0"): uv sync failed, running what .venv has" >&2
 exec "$root/.venv/bin/$(basename "$0")" "$@"

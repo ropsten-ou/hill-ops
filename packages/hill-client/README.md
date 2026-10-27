@@ -49,17 +49,28 @@ if client is not None:                       # None outside hill-ops
 - **on(method, handler)** calls `handler(params)` for each message of that
   kind from hill-ops; a handler may be async.
 - **run()** keeps the client connected until **close()**.
-- **connect(path, wait=5.0)** opens the channel, retrying every 50 ms while
-  hill-ops's strip starts, for apps that handle the stream themselves.
-- **take_focus(pane=None)** gives the focus in hill-ops's window to the tmux
-  pane the program runs in (`$TMUX_PANE`), or to `pane`, as a click on it
-  would: for focus that follows the mouse, call it when the mouse moves
-  over the program while it doesn't have the focus. It never takes the
-  focus from hill-ops's strip while the strip keeps it, for the help, the
-  command line or a question, which close when it goes: a click or Esc
-  gives it back. The panel lets it go, and stays open. It returns whether
-  the pane has the focus now, and False outside tmux. It needs no channel,
-  so programs an app runs beside it can use it too.
+- **connect(path, wait=5.0, limit=2\*\*16)** opens the channel, retrying every
+  50 ms while hill-ops's strip starts, for apps that handle the stream
+  themselves. `limit` is the longest line its reader takes, asyncio's
+  default: past it, `readline()` raises ValueError. A program that's sent
+  whole notes, as palace's preview is, passes a larger one.
+- **take_focus(pane=None, when=None)** gives the focus in hill-ops's window
+  to the tmux pane the program runs in (`$TMUX_PANE`), or to `pane`, as a
+  click on it would: for focus that follows the mouse, call it when the
+  mouse moves over the program while it doesn't have the focus. It never
+  takes the focus from hill-ops's strip while the strip keeps it, for the
+  help, the command line or a question, which close when it goes: a click
+  or Esc gives it back. The panel lets it go, and stays open. `when` is
+  the `time.monotonic()` of the move it's for, now if not given. In a
+  Textual app, that's the `time` of the move the App reads, in its
+  `on_event` while `is_forwarded` is False: the copy `on_mouse_move` gets
+  is stamped as it's made, once the app gets to it. tmux keeps when the move that took the focus last was
+  made (`@hill-mouse-at`), and an older move doesn't take it: the mouse
+  had gone on elsewhere by then. So a program busy drawing, which handles
+  the moves made as the mouse crossed it once the mouse has left, never
+  takes the focus back. It returns whether the pane has the focus now, and
+  False outside tmux. It needs no channel, so programs an app runs beside
+  it can use it too.
 - **Hover()** makes that lazy, as palace's panes and hill-ops's panel are:
   where the focus left from under the mouse, by a key say, a nudge doesn't
   take it back, so a hand brushing the mouse while you type never sends
@@ -68,15 +79,23 @@ if client is not None:                       # None outside hill-ops
   over (a pane, or a part of one; None for nothing that takes the focus)
   and whether that part has the focus: it says whether the part should
   take it now. Call **left(part)** when the focus leaves a part.
-  **take_focus()** asks hill-ops for the focus with `take_focus()`, and after
-  a no doesn't ask again for `Hover.RETRY` seconds (0.25). The mouse must
-  move more than `Hover.NUDGE` (2 columns or 1 row) from where it rested.
+  **take_focus(when=None)** asks hill-ops for the focus with `take_focus()`,
+  for the move made at `when`, and after a no doesn't ask again for
+  `Hover.RETRY` seconds (0.25); not after a no for a move older than the
+  one that took the focus elsewhere, when **beaten** is True, since the
+  next move may be newer. The mouse must move more than `Hover.NUDGE` (2
+  columns or 1 row) from where it rested.
 
 ```python
 hover = Hover()
 
-def on_mouse_move(event):                    # in a Textual app
-    if hover.moved(event.screen_offset, part_under(event), has_focus) and hover.take_focus():
+async def on_event(event):                   # in a Textual app
+    if isinstance(event, events.MouseMove) and not event.is_forwarded:
+        made = event.time                    # as the move was read
+    ...
+
+def on_mouse_move(event):
+    if hover.moved(event.screen_offset, part_under(event), has_focus) and hover.take_focus(made):
         give_focus(part_under(event))
 ```
 

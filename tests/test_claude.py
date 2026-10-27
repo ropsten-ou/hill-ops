@@ -101,9 +101,13 @@ def test_an_answer_shows_without_its_offer_while_it_comes():
 
 def test_claude_runs_with_no_tools_and_none_of_your_settings():
     options = meta("haiku")["claudeCode"]["options"]
-    assert options == {"tools": [], "settingSources": [], "model": "haiku", "persistSession": False}
+    assert options == {
+        "tools": [], "settingSources": [], "model": "haiku", "persistSession": False,
+        "extraArgs": {"name": "hill-ops/strip"},
+    }
     system = meta("haiku")["systemPrompt"]
     assert '"Tip"' in system and '"Question"' in system and "JSON" in system
+    assert "Asked what's next" in system and '"select <project> <number>"' in system
 
 
 PEER = dict(app="palace", keys=[[",", "settings", "app.settings"]],
@@ -181,7 +185,7 @@ def test_claude_hears_the_apps_overview_and_again_when_it_changes(tmp_path):
     current = tmp_path / "current.jsonl"
     current.write_text("")
     context = Context()
-    overview = {"title": "Overview", "where": "work items; last scan 16:43", "lines": [
+    overview = {"title": "Overview", "where": "work items; last scan 16:43", "focus": "zoomed on palace", "lines": [
         {"id": "palace/work/020-x.md", "text": [["● ", "red"], ["palace 020 ", "dim"], ["Commands", ""]],
          "help": "Waits for your go."},
         {"text": "no id, not a line"},
@@ -190,6 +194,7 @@ def test_claude_hears_the_apps_overview_and_again_when_it_changes(tmp_path):
     peer = Peer(writer=None, overview=overview, **PEER)
     news = "\n".join(context.news(peer, [], current, fresh=True))
     assert "palace's Overview, the panel's first tab, as it is now (work items; last scan 16:43):" in news
+    assert "Their focus: zoomed on palace" in news
     assert '- id "palace/work/020-x.md": ● palace 020 Commands (Waits for your go.)' in news
     assert "no id" not in news and "rule" not in news
     assert context.news(peer, [], current, fresh=False) == []

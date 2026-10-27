@@ -13,11 +13,13 @@ hill-ops · applies right away.
 - **App width** (`layout.layout.app`): How much of the window's width the app takes, on the left, when it runs panes beside it. Choices: `15%`, `20%`, `25%`, `30%`, `35%`, `40%`, `45%`, `50%`. Default: `25%`.
 - **Claude width** (`layout.layout.claude`): How much of the window's width the Claude pane takes, on the right of the app's panes; off hides it. Choices: `off`, `15%`, `20%`, `25%`, `30%`, `35%`, `40%`, `45%`, `50%`. Default: `30%`.
 - **Panel height** (`layout.panel_height`): How much of the window this panel covers. Choices: `1/4`, `1/3`, `1/2`. Default: `1/3`.
+- **Claude's side** (`layout.layout.panel_claude`): How much of the panel's width Claude takes, on its right: aligned under the Claude pane (half the panel without one), or a share of the panel, as dragging the border between them sets. Under 100 columns Claude goes under the settings. Choices: `aligned`, `25%`, `30%`, `35%`, `40%`, `45%`, `50%`, `55%`, `60%`, `65%`, `70%`, `75%`. Default: `aligned`.
 
 ### Hill
 
 hill-ops · applies right away.
 
+- **Open at start** (`hill.open_at_start`): Open the panel as hill-ops starts, on the app's overview, the app keeping the focus; or keep the strip to one row until it's asked for. Choices: `false` (off), `true` (on). Default: `true`.
 - **Group tabs** (`hill.tabs`): Show the group tabs above the settings, or below them. Choices: `top`, `bottom`. Default: `top`.
 - **Clock** (`hill.clock`): The time at the strip's right end: in the locale's format, 12-hour, 24-hour, or off. On a narrow strip it goes before the app's keys do. Choices: `locale`, `12-hour`, `24-hour`, `off`. Default: `locale`.
 - **Event log** (`hill.events`): Keep a month of commands, settings and help you use, for Claude; never your text. Choices: `false` (off), `true` (on). Default: `true`.
@@ -42,7 +44,8 @@ Typed after `:` on the panel's line.
 - `key tree`: a key goes down a group or runs its command, as a click on it does; Bksp goes up a level
 - `:set :toggle`: panel's line: change a setting to a value, or to its next one, GROUP.KEY completed with Tab
 - `Tab`: panel's line, after ":": complete the highlighted command
-- `↑ ↓`: panel's line, after ":": pick a command; else between the settings and the line
+- `↑ ↓`: panel's line, after ":": pick a command; else between the settings, the tabs and the line
+- `← →`: panel, on the tabs (↑ from the first row): switch tab
 - `Ret`: panel's line: run the command, ask Claude, or take what it offers; question: answer it
 - `PgUp PgDn`: panel: scroll Claude's answer
 - `drag a border`: resize the panes beside it; the widths snap to Layout's steps, and are kept

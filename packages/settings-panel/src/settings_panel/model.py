@@ -261,6 +261,11 @@ class Listing:
     """What picking a line does, for its key."""
     empty: str = "Nothing here."
     """What the list says while it has no lines."""
+    on_move: Callable[[Entry], None] | None = None
+    """Called with the line the cursor moved to, by ↑↓ or a click; not by
+    `select_entry()`."""
+    selected: str = ""
+    """The `id` of the line to start on, else the first."""
 
 
 def panel_settings() -> list[Setting]:

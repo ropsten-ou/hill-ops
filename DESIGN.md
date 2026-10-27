@@ -470,3 +470,66 @@ tmux's buffers held every selection. hill-ops now sets tmux's
 xsel) where there is one, and hill-client's `copy` runs it for the panel
 and palace's panes. OSC 52 stays, since over ssh it's the only way to the
 clipboard of the machine you sit at.
+
+**2026-10-10 · The panel open at start, the app keeping the focus; ←→ on
+the tab row.** The panel held the overview and the settings, but showed
+only when asked, so the overview, what wants you across projects, went
+unread (work item 023). It now opens as hill-ops starts, at the app's
+hello, so the app's own groups come first, on the overview, and an
+overview that comes later takes the first tab while the panel hasn't been
+used. It doesn't take the focus: you started the app to use it, and the
+panel is there to read, as it is when you go back to the app with it open.
+←→ already move between tiles and change a value in a list, so the tab row
+gets a cursor of its own, reached with ↑ from the first row (↓ from the
+last, with the tabs below), where ←→ switch tab: no key changes what it did
+before, and the tabs are where the arrows lead anyway. Hill → Open at start
+turns it off; the tests start with it off, as most are about the strip on
+its line.
+
+**2026-10-10 · The panel side by side, Claude under the Claude pane.**
+Claude sat under the settings, so its answer had the rows the settings
+left it, and scrolled soon (work item 024). The settings now take the
+left, Claude the right, both at the panel's full height. Where the border
+between them goes, Pierre chose: under the Claude pane's own border, so
+Claude in the strip sits under palace's Claude, the window reading as two
+columns, the settings under the preview; it follows that pane as it
+changes width, until you drag the panel's border, which then keeps its
+own share. Under 100 columns the sides would be too narrow for the
+settings' tiles and Claude's answer both, so the panel stacks them as
+before. settings-panel offers the side as `beside(columns)`, around what
+`compose_under()` already yields, so the same widgets go under or beside
+the settings with no second set to keep.
+
+**2026-10-15 · The strip's Claude is named `hill-ops/strip`.** Other
+Claude sessions on the machine listed it in `ListAgents` as
+`hill-ops-60`, the folder's name and a suffix, like a project's session
+they might message (work item 028). Claude Code has no flag or setting
+that keeps a session off that list, so it gets a name instead: `meta()`
+passes `extraArgs: {"name": "hill-ops/strip"}`, which claude-agent-acp
+hands to the Agent SDK and the SDK to `claude` as `--name`. The name is
+fixed, not the app's: Claude starts once for the strip's session, before
+an app may have said hello, and keeps going when the app changes.
+
+**2026-10-23 · A pane out of sight keeps its size.** A pane put out of
+sight goes to a window of its own, which tmux made the client's full size
+(308 columns where the Claude pane had 107). `claude` rewraps its lines at
+the new width, and again on the way back. Done while it was writing, that
+left its view out of step with its lines: the first wheel step up then
+jumped more than a screen, onto stale rows (hill work/076; a change of
+height alone did nothing). So `_hide()` sizes the window to the pane's
+shown size (`resize-window`, which makes that window's size manual), and
+a program out of sight sees no change of size at all.
+
+**2026-10-27 · The public repos follow each week, with a patch release.**
+Exported by hand, the public repos had fallen 18 days and some 250
+commits behind (work item 032). A weekly timer now exports hill-ops,
+micro-claude and hill in that order, pushes what changed and, once CI is
+green, tags the release, so PyPI follows. This replaces one commit per
+release, and the tag by hand of 2026-10-08. The export sets the versions:
+against the last tag, a package keeps its released version, or takes the
+next patch when its folder changed. A new minor version is still raised
+by hand, in the private repo, and wins. hill-ops goes first and waits for
+its Publish run, since hill's lock takes hill-ops's packages from PyPI. A
+quiet week pushes nothing, a newer dependency in the lock alone included.
+A check that fails, CI that's red or a release that doesn't go is
+logged, and the next repo still goes.

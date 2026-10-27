@@ -71,6 +71,27 @@ def test_connect_waits_for_the_strip_to_start(path):
     asyncio.run(go())
 
 
+def test_connect_reads_lines_up_to_its_limit(path):
+    long = b"x" * 2**17 + b"\n"
+
+    async def go():
+        async def serve(reader, writer):
+            writer.write(long)
+            await writer.drain()
+
+        server = await asyncio.start_unix_server(serve, path=path)
+        reader, writer = await connect(path, limit=2**18)
+        assert await reader.readline() == long
+        writer.close()
+        reader, writer = await connect(path)
+        with pytest.raises(ValueError):
+            await reader.readline()
+        writer.close()
+        server.close()
+
+    asyncio.run(go())
+
+
 def test_connect_gives_up_after_waiting(path):
     with pytest.raises(FileNotFoundError):
         asyncio.run(connect(path, wait=0.1))
@@ -172,6 +193,33 @@ def test_take_focus_gives_a_pane_the_focus_but_not_while_the_strip_keeps_it(monk
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+def test_take_focus_never_follows_a_move_older_than_one_that_took_it_elsewhere(monkeypatch):
+    name = f"hill-client-late-{os.getpid()}"
+
+    def tmux(*args):
+        return subprocess.run(["tmux", "-L", name, *args], capture_output=True, text=True).stdout.strip()
+
+    claude = tmux("-f", os.devnull, "new-session", "-d", "-s", "hill", "-x", "80", "-y", "24", "-P", "-F", "#{pane_id}", "sleep 60")
+    socket = tmux("display", "-p", "#{socket_path}")
+    try:
+        preview = tmux("split-window", "-h", "-d", "-t", claude, "-P", "-F", "#{pane_id}", "sleep 60")
+        monkeypatch.setenv("TMUX", f"{socket},1,0")
+
+        def active():
+            return tmux("display", "-p", "-t", "hill", "#{pane_id}")
+
+        assert take_focus(preview, when=10.0) and active() == preview  # the mouse crosses the preview
+        assert take_focus(claude, when=10.5) and active() == claude  # and goes on into Claude's pane
+        # A move the preview handles late, made while the mouse was over it.
+        assert not take_focus(preview, when=10.2) and active() == claude
+        assert take_focus(preview, when=11.0) and active() == preview  # back over it
+        assert take_focus(claude) and active() == claude  # by default, a move made now
+    finally:
+        tmux("kill-server")
+        Path(socket).unlink(missing_ok=True)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
 def test_copy_hands_the_text_to_tmuxs_copy_command(monkeypatch, tmp_path):
     name = f"hill-client-copy-{os.getpid()}"
 
@@ -211,6 +259,16 @@ def test_hover_takes_the_focus_lazily(monkeypatch):
     assert not hover.moved((1, 3), None, focused=False)  # over nothing that takes the focus
 
     asked = []
-    monkeypatch.setattr(hill_client, "take_focus", lambda: asked.append(1) or False)
+    monkeypatch.setattr(hill_client, "_take", lambda pane, when: asked.append(when) or (False, False))
     assert not hover.take_focus() and not hover.take_focus()  # hill-ops's strip keeps it
-    assert asked == [1]  # not asked again at once
+    assert asked == [None] and not hover.beaten  # not asked again at once
+
+
+def test_hover_asks_again_at_once_after_a_late_move(monkeypatch):
+    asked = []
+    monkeypatch.setattr(hill_client, "_take", lambda pane, when: asked.append(when) or (False, True))
+    hover = Hover()
+    # Refused: a move made after it took the focus elsewhere.
+    assert not hover.take_focus(1.0) and hover.beaten
+    assert not hover.take_focus(2.0)
+    assert asked == [1.0, 2.0]  # no RETRY wait: the next move may well be newer

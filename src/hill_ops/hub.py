@@ -1,9 +1,9 @@
 """The channel's hub: a local socket where apps say hello, ask the strip for
 their settings, their help, the command line, their key tree, an answer to
 a question or Claude, report their errors, send an overview for the
-panel's first tab, and hear back when a setting changed, a hint was
-clicked, a command was entered, a question answered or a line of their
-overview picked.
+panel's first tab and what they have selected in it, and hear back when a
+setting changed, a hint was clicked, a command was entered, a question
+answered, or a line of their overview picked or moved to.
 
 The app in the pane with the focus owns the strip: the one whose own pane
 it is, or the one hill-ops runs it for, beside it. Apps in the same pane form a
@@ -48,13 +48,17 @@ class Peer:
     """The panes hill-ops runs beside the app, for it."""
     overview: dict | None = None
     """The app's overview, for the panel's first tab, as it last sent it."""
+    overview_selected: str = ""
+    """The id of the overview's line the app has selected, or its cursor
+    was last on, for the panel to open there."""
 
 
-REQUESTS = ("settings.open", "command.open", "help.open", "tree.open", "ask", "claude.open", "panes", "panes.end", "over", "overview")
+REQUESTS = ("settings.open", "command.open", "help.open", "tree.open", "ask", "claude.open", "panes", "panes.end", "over", "overview",
+            "overview.select")
 """What an app can ask the strip for."""
-REPORTS = ("error",)
+REPORTS = ("error", "used")
 """What an app tells hill-ops for the event log alone."""
-REPLIES = ("settings.changed", "run", "command", "answer", "over.done", "overview.pick")
+REPLIES = ("settings.changed", "run", "command", "answer", "over.done", "overview.pick", "overview.cursor")
 """What hill-ops tells apps."""
 
 
