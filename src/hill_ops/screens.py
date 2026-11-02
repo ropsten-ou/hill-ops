@@ -378,7 +378,7 @@ class PanelScreen(SettingsScreen):
             yield _Line(self.text, placeholder=self.placeholder(), select_on_focus=False, id="input")
 
     def placeholder(self) -> str:
-        own = any(name not in ("set", "toggle") for name, *_ in self.commands)
+        own = any(name not in ("set", "toggle", "close") for name, *_ in self.commands)
         return f"Search, ask Claude, or : for {self.about}'s commands" if own else "Search or ask Claude, : to set"
 
     def on_mount(self) -> None:

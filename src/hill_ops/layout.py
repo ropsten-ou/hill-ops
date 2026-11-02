@@ -167,6 +167,12 @@ class Layout:
         """The program over the side panes, and its pane."""
         self.claude_shown = True
         """Whether the Claude pane shows (Layout → Claude width isn't off)."""
+        self.colors: tuple[str, str] | None = None
+        """The background of the Claude pane and of a program over the side
+        panes, without the focus and with it, as tmux styles; None for the
+        terminal's. `style()` sets it."""
+        self.dark = True
+        """Whether the theme is dark, for a Claude pane that starts."""
         self.app_width = APP_WIDTH.default
         self.claude_width = CLAUDE_WIDTH.default
         self.row: list[str] = []
@@ -201,7 +207,12 @@ class Layout:
                 continue
             if parked is not None:
                 gone.append(parked[1])
-            pane = self.start(side)
+            if place == "claude":
+                pane = self.start(side, {"COLORFGBG": "15;0" if self.dark else "0;15"})
+                if pane and self.colors is not None:
+                    self._style(pane)
+            else:
+                pane = self.start(side)
             if pane:
                 self.side[place] = (side, pane)
         self.arrange()
@@ -224,14 +235,39 @@ class Layout:
         for pane in gone:
             self.tmux.run("kill-pane", "-t", pane)
 
-    def open_over(self, side: Side, colors: tuple[str, str] | None = None) -> str | None:
+    def style(self, colors: tuple[str, str] | None, dark: bool) -> None:
+        """Give the Claude pane, those out of sight too, and a program over
+        the side panes the theme's background: `colors` without the focus
+        and with it, as tmux styles, or None for the terminal's (an ansi
+        theme). They are programs that leave their background to the
+        terminal, as Claude and micro do; through tmux, Claude asks for
+        it and is told when it changes, and takes a dark or a light theme
+        from it. A Claude pane that starts has COLORFGBG for `dark` until
+        tmux answers it."""
+        self.dark = dark
+        if colors == self.colors:
+            return
+        self.colors = colors
+        claude = [pane for (place, _), (_, pane) in self.parked.items() if place == "claude"]
+        if (shown := self.side.get("claude")) is not None:
+            claude.append(shown[1])
+        for pane in [*claude, *([self.over[1]] if self.over else [])]:
+            self._style(pane)
+
+    def _style(self, pane: str) -> None:
+        if self.colors is None:
+            self.tmux.run("set", "-p", "-u", "-t", pane, "window-style", ";",
+                          "set", "-p", "-u", "-t", pane, "window-active-style")
+        else:
+            self.tmux.run("set", "-p", "-t", pane, "window-style", self.colors[0], ";",
+                          "set", "-p", "-t", pane, "window-active-style", self.colors[1])
+
+    def open_over(self, side: Side) -> str | None:
         """Run `side` over the side panes, which leave the window until it
-        exits; its pane gets the focus. It's told how wide the Claude pane
-        was, in HILL_CLAUDE_COLUMNS, so an editor can put a chat of its own
-        there. `colors` are its pane's background without the focus and with
-        it, as tmux styles, for a program that leaves its background to the
-        terminal, as micro does. Its pane, or None if it couldn't start or
-        one runs already."""
+        exits; its pane gets the focus, and the theme's background (see
+        `style()`). It's told how wide the Claude pane was, in
+        HILL_CLAUDE_COLUMNS, so an editor can put a chat of its own there.
+        Its pane, or None if it couldn't start or one runs already."""
         if self.over is not None:
             return None
         extra = {}
@@ -242,9 +278,8 @@ class Layout:
         pane = self.start(side, extra, over=True)
         if not pane:
             return None
-        if colors is not None:
-            self.tmux.run("set", "-p", "-t", pane, "window-style", colors[0], ";",
-                          "set", "-p", "-t", pane, "window-active-style", colors[1])
+        if self.colors is not None:
+            self._style(pane)
         self.over = (side, pane)
         self.arrange()
         self.tmux.run("select-pane", "-t", pane)

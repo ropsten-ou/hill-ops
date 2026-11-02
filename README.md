@@ -258,9 +258,10 @@ does, and closes once the command has run, or with a click in the app,
 unless you asked Claude something meanwhile; one that was open stays,
 saying what ran.
 
-Two commands are hill-ops's own, after the app's, as Helix's are: `:set
-SETTING VALUE` changes a setting, and `:toggle SETTING` changes it to its
-next value, round to the first. A setting is named by its group's id and
+Three commands are hill-ops's own, after the app's, as Helix's are: `:set
+SETTING VALUE` changes a setting, `:toggle SETTING` changes it to its
+next value, round to the first, and `:close` ends the conversation with
+Claude (see Claude in the strip). A setting is named by its group's id and
 its key, by dots (`:set list.notes.sort modified`); a value as the panel
 shows it or as JSON (`true`, `4`). Tab completes the setting, then its
 value. The setting shows selected in the panel, and the line says what it
@@ -336,9 +337,17 @@ palace's editor: it takes the view's and the Claude pane's place, and gets
 the focus. They keep running out of sight, and come back as they were when
 it exits; the app hears its exit status. It's told how wide the Claude pane
 was (`$HILL_CLAUDE_COLUMNS`), so an editor can put a chat of its own there,
-as micro-claude does. Its pane is lighter while it has the focus, as the
-panel is, where the program leaves its background to the terminal, as
-micro's simple colorscheme does.
+as micro-claude does.
+
+The Claude pane, and a program over the side panes, have the theme's
+background, the strip's, lighter while they have the focus, as the panel
+is; they follow it when the theme changes. They are programs that leave
+their background to the terminal, as Claude and micro's simple
+colorscheme do. Claude, with its theme set to `auto` (palace's sessions
+are), asks tmux for that background and is told when it changes, so it
+takes a dark or a light theme with the app's, within about 2 seconds; it
+starts with `COLORFGBG` saying which, for the moment before tmux answers.
+An ansi theme leaves them the terminal's background.
 
 The strip follows the focus: it shows the keys of the app in the pane you
 click, its own or one it runs beside it, and the panel and the help are
@@ -476,8 +485,8 @@ declares, as Helix's book pages are generated from its code: its settings
 by group, each with its `:set` name, help, choices and default, from its
 profile; its commands, each with its keys in the key tree, and its keys on the strip and in each section of
 its help, from its last hello (an app that never said hello has only its
-settings). `hill-ops docs` alone prints hill-ops's own: Layout and Hill, `:set`
-and `:toggle`, and the strip's keys. It's what the panel's line searches,
+settings). `hill-ops docs` alone prints hill-ops's own: Layout and Hill, `:set`,
+`:toggle` and `:close`, and the strip's keys. It's what the panel's line searches,
 so what's documented is what can be found, and nothing is written twice.
 
 What isn't documented, a setting with no `help`, a command that doesn't
@@ -584,15 +593,44 @@ you there.
   only if it's one the app listed, and it runs as if typed after `:`, the
   panel staying open. A setting to show opens selected in the panel,
   unchanged, so "where is X" gets "here".
-- **Work items:** Claude can file in hill-ops and in each app whose profile
-  names a work folder (see Profiles), so in hill-ops, palace and micro-claude.
-  It offers one only for what doesn't exist and isn't an open item already:
-  the app's project when it's about the app, hill-ops's when it's about the
-  strip, the panel, the layout or Claude. Taken, hill-ops writes
-  `work/NNN-slug.md`, numbered after the last, with status `open`, the Goal
-  and Done when Claude drafted, and a note saying it came from the strip,
-  on which app; adds its line to the folder's `README.md`; and says where on
-  the panel. It never commits: the item's own session, or you, does.
+- **Work items:** Claude can file in hill-ops, in each app whose profile
+  names a work folder (see Profiles), and, where `~/projects/new-item`
+  exists, in each repo in `~/projects` with a `work/` folder
+  (`$HILL_PROJECTS_DIR` for another folder). It reads their open items
+  first, the start of each Goal for hill-ops's and the apps', the title
+  alone for the others, and offers one only for what doesn't exist and
+  isn't an open item already, in the project it belongs to. Taken, in a
+  repo of `~/projects`, `new-item` claims the number, commits the bare
+  item and pushes it at once; hill-ops then writes the Goal and Done when
+  Claude drafted, a note saying it came from the strip, on which app, and
+  its line in the folder's `README.md`, commits those and pushes them when
+  the item was pushed. The line goes with the open items, the list before
+  the file's first `## ` heading, never under `## Recurring`. A
+  `README.md` with other changes gets the line, not committed. The panel says where the item is and what became of it in
+  git, as `new-item` said it ("pushed", "not pushed: this repo holds
+  commits waiting for a push by hand"). Filing runs off the strip's loop,
+  since `new-item` fetches and pushes. Elsewhere, hill-ops writes
+  `work/NNN-slug.md`, numbered after the last, and its line, and never
+  commits: the item's own session, or you, does. Claude may add the gist
+  of the conversation, a line in the item's Notes.
+- **Handing over:** when you want to work on it now and the app has a
+  `work` command (palace's `:work`), Claude offers to "file a work item and
+  work on it". Taken, hill-ops files it, sends `work <the item's path>` to
+  the app, which starts the item's own session in Claude's pane, and ends
+  the strip's conversation (as `:close` does); the panel stays open and
+  says what was filed and handed over. Any item filed while the app has a
+  `work` command is offered to work on next, whatever Claude offered:
+  Ret again hands it over the same way. The new session starts from the item's file, so the
+  conversation is handed over through the gist in its Notes, not the chat.
+- **Closing:** `:close` on the panel's line ends the conversation: Claude
+  stops, so the next question starts a new session, and what was said
+  goes; the panel stays, saying so. A work item Claude offered and you
+  didn't take, hill-ops points at first ("Not filed yet: Ret files …");
+  else, after a question, Claude first hears it's closing, and when
+  something discussed wasn't filed it offers that work item. Either way
+  Ret files it, or `:close` again leaves it. Esc still only closes the
+  panel, and the conversation is there when it opens again. Claude never
+  says it filed something: nothing is filed until you take its offer.
 - **Tips** come from what you do: a key for something you reach by
   clicking, a setting that suits what you keep changing, help on something
   you look up again and again, a layout that suits the window's new size. The panel's tip line always has one: Claude

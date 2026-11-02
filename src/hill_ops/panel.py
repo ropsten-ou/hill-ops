@@ -25,6 +25,7 @@ import asyncio
 import json
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +45,7 @@ from settings_panel import OFF_ON, Entry, Group, JsonStore, Listing, OverlayStor
 from hill_client import SOCKET, Hover, copy
 
 from . import clock
-from .claude import Answer, Context, command, meta, parse_answer, parse_tip, question_prompt, shown, tip_prompt
+from .claude import Answer, Context, Draft, closing_prompt, command, meta, parse_answer, parse_tip, question_prompt, shown, tip_prompt
 from .events import SETTING as EVENT_LOG_KEY
 from .events import EventLog, command_words, is_on, used_words
 from .hub import Hub, Peer
@@ -53,7 +54,7 @@ from .layout import APP_WIDTH, CLAUDE_WIDTH, PANEL_CLAUDE, PANEL_HEIGHT, PANEL_S
 from .instances import INSTANCE
 from .paths import config_home
 from .profiles import ProfileError, app_theme, known, register
-from .work import Project, file_item, hill_project
+from .work import Project, desk_projects, file_item, hill_project
 from .runner import over_channel
 from .keytree import OPEN_ACTION as TREE_ACTION
 from .keytree import check_tree, opener, sequences
@@ -70,6 +71,7 @@ STRIP_HELP = [
     ("↓ Tab", "panel's line, with matches shown: pick one, which Ret takes: a setting or a key shows, a command is typed"),
     ("key tree", "a key goes down a group or runs its command, as a click on it does; Bksp goes up a level"),
     (":set :toggle", "panel's line: change a setting to a value, or to its next one, GROUP.KEY completed with Tab"),
+    (":close", "panel's line: end the conversation with Claude, which first offers to file what's unfiled"),
     ("Tab", "panel's line, after \":\": complete the highlighted command"),
     ("↑ ↓", "panel's line, after \":\": pick a command; else between the settings, the tabs and the line"),
     ("← →", "panel, on the tabs (↑ from the first row): switch tab"),
@@ -216,6 +218,10 @@ def set_commands(groups: list[Group]) -> list[list]:
         ["set", "SETTING VALUE", "change a setting", pairs],
         ["toggle", "SETTING", "change a setting to its next value", [setting_id(g, s) for g, s in settings]],
     ]
+
+
+CLOSE_COMMAND = ["close", "", "end the conversation with Claude, which first offers to file what's unfiled", []]
+"""hill-ops's `:close`, as the line lists it."""
 
 
 def next_value(setting: Setting, value: Any) -> Any:
@@ -383,6 +389,10 @@ class Panel(App):
         """Requests that came while the strip was busy."""
         self.agent: Agent | None = None
         """Claude, over ACP, started for the first tip or question."""
+        self.asked = False
+        """A question went to Claude since the conversation started."""
+        self.closing = False
+        """`:close` asked Claude what's unfiled; the next one ends it."""
         self.context = Context()
         """What Claude has been told in its session."""
         self.talk = Talk()
@@ -519,10 +529,13 @@ class Panel(App):
         """Take the theme of the app that owns the strip, from its profile's
         theme setting, so the window is in one theme. An app with none, such
         as micro, leaves it to the last app to say hello that has one;
-        Textual's own when no app has one."""
+        Textual's own when no app has one. The Claude pane and a program
+        over the side panes take its background."""
         peers = [self.hub.active, *reversed(self.hub.stack)] if self.hub.active else []
         themes = (app_theme(peer.app) for peer in peers)
         self.theme = next((t for t in themes if t in self.available_themes), DEFAULT_THEME)
+        if self.layout is not None:
+            self.layout.style(self.pane_colors(), self.current_theme.dark)
 
     def report(self, peer: Peer, method: str, params: dict) -> None:
         """An app's error, for the log only: the app shows it itself; or its
@@ -783,16 +796,19 @@ class Panel(App):
         side = Side.parse(params)
         if self.layout is None or side is None:
             return
-        pane = self.layout.open_over(side, self.pane_colors())
+        pane = self.layout.open_over(side)
         if pane is None:
             return  # one runs already
         self.record("over", peer.app, name=side.name)
         peer.side.add(pane)
         self.run_worker(self.wait_over(peer, pane), exit_on_error=False)
 
-    def pane_colors(self) -> tuple[str, str]:
-        """The background of a program over the side panes, as tmux styles,
-        without the focus and with it: the panel's (FOCUSED)."""
+    def pane_colors(self) -> tuple[str, str] | None:
+        """The background of the Claude pane and of a program over the side
+        panes, as tmux styles, without the focus and with it: the panel's
+        (FOCUSED). None for a theme that leaves it to the terminal (ansi)."""
+        if self.current_theme.background == "ansi_default":
+            return None
         colors = self.get_css_variables()
         surface, text = Color.parse(colors["surface"]), Color.parse(colors["foreground"])
         return f"bg={Color.parse(colors['background']).hex}", f"bg={surface.tint(text.with_alpha(FOCUS_TINT)).hex}"
@@ -1109,7 +1125,7 @@ class Panel(App):
             return set_commands(groups)
         keys = sequences(peer.tree, opener(peer.keys))
         own = [[*(list(c) + ["", "", []])[:4], keys[c[0]]] if c[0] in keys else c for c in peer.commands]
-        return [*own, *set_commands(groups)]
+        return [*own, *set_commands(groups), CLOSE_COMMAND]
 
     def search_index(self) -> list[Found]:
         """What the panel's line searches: every known app's settings and
@@ -1126,11 +1142,19 @@ class Panel(App):
         return [*running.values(), *(docs for docs in remembered() if docs.app not in running)]
 
     def projects(self) -> list[Project]:
-        """Where Claude can file work items: hill-ops's own work folder, and
-        each known app's whose profile names one."""
+        """Where Claude can file work items: hill-ops's own work folder, each
+        known app's whose profile names one, and each repo in ~/projects
+        with a work folder. One of those under its app's name is filed in
+        through new-item too."""
         profiles, _ = known()
         found = [Project(p.app, p.work) for p in profiles if p.work is not None and p.work.is_dir()]
-        return _one_per_folder([*([own] if (own := hill_project()) is not None else []), *found])
+        desk = {p.folder.resolve(): p for p in desk_projects()}
+        own = hill_project()
+        named = [
+            replace(p, repo=d.repo) if (d := desk.get(p.folder.expanduser().resolve())) else p
+            for p in [*([own] if own is not None else []), *found]
+        ]
+        return _one_per_folder([*named, *desk.values()])
 
     def take_found(self, found: Found) -> None:
         """A match on the panel's line, taken: a setting shows selected in
@@ -1185,9 +1209,13 @@ class Panel(App):
     def run_command(self, line: str, offered: bool = False) -> None:
         """A command for the app on the strip, typed on the panel's line
         after ":", or `offered` by Claude. The panel closes if it opened as
-        the app's command line; else it says what ran. `:set` and `:toggle`
-        are hill-ops's own."""
+        the app's command line; else it says what ran. `:set`, `:toggle`
+        and `:close` are hill-ops's own."""
         peer = self.hub.active
+        if line.strip() == "close":
+            self.record("command", "hill", **command_words(line, [CLOSE_COMMAND]))
+            self.close_talk()
+            return
         if line.split(" ", 1)[0] in ("set", "toggle"):
             panel = self.panel()
             groups = [g for g in panel.groups if isinstance(g, Group)] if panel is not None else []
@@ -1292,23 +1320,58 @@ class Panel(App):
         last ones."""
         self.record("claude.ask")
         self.command_only = False
+        self.asked, self.closing = True, False
         self.keep_focus()
         said = Said("claude", "", waiting=True)
         self.talk.said = [Said("you", question), said]
         self.show_talk()
         self.run_worker(self.fetch_answer(question, said), exit_on_error=False)
 
-    async def fetch_answer(self, question: str, said: Said) -> None:
+    def close_talk(self) -> None:
+        """`:close`: the conversation with Claude ends. A work item Claude
+        offered and you didn't take, hill-ops points at first; else, after a
+        question, Claude first hears it's closing, and may offer to file
+        what was discussed and not filed. Either way it ends at the next
+        `:close`."""
+        if self.agent is None or not self.asked or self.closing:
+            self.end_talk()
+            return
+        self.closing = True
+        self.keep_focus()
+        if (last := self.talk.last) is not None and (draft := last.work) is not None:
+            self.talk.said.append(Said("hill", f"Not filed yet: Ret files {draft.project.name}'s {draft.title}; :close again leaves it"))
+            self.show_talk()
+            return
+        said = Said("claude", "", waiting=True)
+        self.talk.said.append(said)
+        self.show_talk()
+        self.run_worker(self.fetch_answer(None, said), exit_on_error=False)
+
+    def end_talk(self) -> None:
+        """The conversation ends: Claude stops, so the next question starts
+        a new one, and what was said goes. The panel stays and says so."""
+        self.record("claude.close")
+        self.asked = self.closing = False
+        self.talk.said, self.talk.last = [Said("hill", "Conversation with Claude closed: the next question starts a new one")], None
+        if self.agent is not None:
+            agent, self.agent = self.agent, None
+            self.run_worker(agent.stop())
+        if self.panel() is None:
+            self.say_on_line("Conversation with Claude closed", seconds=TIP_SHOWN)
+        self.show_talk()
+
+    async def fetch_answer(self, question: str | None, said: Said) -> None:
         """Claude's answer, shown as it comes; once it's all there, what it
-        offers. If the panel has closed meanwhile, the strip's line says so."""
+        offers. If the panel has closed meanwhile, the strip's line says so.
+        With no `question`, the conversation is closing: an answer that
+        offers no work item ends it."""
         peer = self.hub.active
         groups = self.claude_groups(peer)
         projects = self.projects()
 
         def prompt(fresh: bool) -> str:
-            return question_prompt(question, self.context.news(
-                peer, groups, self.event_log.path, fresh, self.known_apps(), projects,
-            ))
+            news = self.context.news(peer, groups, self.event_log.path, fresh, self.known_apps(), projects)
+            return closing_prompt(news) if question is None else question_prompt(question, news)
 
         def grew(text: str) -> None:
             said.text = shown(text)
@@ -1324,6 +1387,9 @@ class Panel(App):
             answer = parse_answer(
                 reply, groups, [title for title, _ in help_sections(peer)], peer.commands if peer else None, projects,
             )
+            if question is None and answer.work is None:
+                self.end_talk()
+                return
             said.text, said.answer, said.waiting = answer.text or "No answer from Claude just now", answer, False
             if said in self.talk.said:
                 self.talk.last = answer
@@ -1343,27 +1409,25 @@ class Panel(App):
         the settings, and the panel shows it; a command goes to the app, as
         one typed after ":"; a section of the help opens over the panel, and
         Esc goes back to it. A setting to show opens selected in the panel,
-        unchanged; a work item is filed, and the panel says where."""
+        unchanged; a work item is filed, and the panel says where; one just
+        filed is handed over to its session."""
         if answer is None or answer.offer is None:
             return
         self.record("claude.take")
         changing, section, command, showing, draft = answer.setting, answer.help, answer.command, answer.show, answer.work
-        answer.setting = answer.help = answer.command = answer.show = answer.work = None
+        handover = answer.handover
+        answer.setting = answer.help = answer.command = answer.show = answer.work = answer.handover = None
         if self.talk.last is answer:
             self.talk.last = None
-        if draft is not None:
-            peer = self.hub.active
-            try:
-                path = file_item(draft.project, draft.title, draft.goal, draft.done_when, peer.app if peer else None)
-            except OSError as e:
-                said = f"Not filed: {e}"
-                self.record("problem", text=said)
-            else:
-                self.record("work.filed", project=draft.project.name)
-                said = f"Filed {draft.project.name} {path.name[:3]}, {draft.title}: {path}, not committed"
-            self.talk.said.append(Said("hill", said))
+        if handover is not None:
+            if (peer := self.hub.active) is not None:
+                self.hand_over(peer, *handover)
+        elif draft is not None:
+            said = Said("hill", f"Filing a {draft.project.name} work item: {draft.title}", waiting=True)
+            self.talk.said.append(said)
             self.show_talk()
             self.show_tip()
+            self.run_worker(self.file_draft(draft, said), exit_on_error=False)
         elif showing is not None:
             group, setting = showing
             if (panel := self.panel()) is not None:
@@ -1385,6 +1449,47 @@ class Panel(App):
         else:
             self.show_tip()
             self.open_help(self.hub.active, section, self.back_to_panel)
+
+    async def file_draft(self, draft: Draft, said: Said) -> None:
+        """File the work item Claude drafted, off the event loop, since
+        new-item fetches and pushes; then say where it is and what became
+        of it in git, as new-item said it: after the conversation's end if
+        it ended meanwhile, and on the strip's line if the panel closed."""
+        peer = self.hub.active
+        try:
+            filed = await asyncio.to_thread(
+                file_item, draft.project, draft.title, draft.goal, draft.done_when, peer.app if peer else None,
+                None, draft.gist,
+            )
+        except OSError as e:
+            said.text = f"Not filed: {e}"
+            self.record("problem", text=said.text)
+        else:
+            self.record("work.filed", project=draft.project.name)
+            said.text = f"Filed {draft.project.name} {filed.path.name[:3]}, {draft.title}: {filed.path}, {filed.note}"
+            if peer is not None and peer in self.hub.stack and any(c and c[0] == "work" for c in peer.commands):
+                name = f"{draft.project.name} {filed.path.name[:3]}"
+                if draft.work_on:
+                    self.hand_over(peer, name, filed.path)
+                elif said in self.talk.said:  # else Ret on an empty line hands it over next
+                    said.answer = self.talk.last = Answer(said.text, handover=(name, filed.path))
+        said.waiting = False
+        if said not in self.talk.said:  # the conversation ended meanwhile: said after it
+            self.talk.said.append(said)
+        if self.panel() is None:  # closed meanwhile: the line says it
+            self.say_on_line(said.text, seconds=TIP_SHOWN)
+        self.show_talk()
+
+    def hand_over(self, peer: Peer, name: str, path: Path) -> None:
+        """Hand the conversation over to a work item's own session, `name`
+        as "mac-maint 004": the app's `work` command starts it, and it goes
+        on from the item's file; this conversation ends, and the panel stays
+        open, saying so."""
+        self.record("command", peer.app, **command_words("work", peer.commands))
+        self.hub.reply(peer, "command", line=f"work {path}")
+        self.end_talk()
+        self.talk.said.append(Said("hill", f"Handed over to {name}'s session"))
+        self.show_talk()
 
     def back_to_panel(self, _result: Any = None) -> None:
         """Back to the panel from the help Claude offered, the focus still in

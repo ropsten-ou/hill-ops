@@ -32,6 +32,7 @@ Typed after `:` on the panel's line.
 
 - `:set SETTING VALUE`: change a setting: SETTING is its `:set` name, VALUE one of its choices.
 - `:toggle SETTING`: change a setting to its next value, round to the first.
+- `:close`: end the conversation with Claude, which first offers to file what was discussed and not filed.
 
 ## Keys
 
@@ -43,6 +44,7 @@ Typed after `:` on the panel's line.
 - `↓ Tab`: panel's line, with matches shown: pick one, which Ret takes: a setting or a key shows, a command is typed
 - `key tree`: a key goes down a group or runs its command, as a click on it does; Bksp goes up a level
 - `:set :toggle`: panel's line: change a setting to a value, or to its next one, GROUP.KEY completed with Tab
+- `:close`: panel's line: end the conversation with Claude, which first offers to file what's unfiled
 - `Tab`: panel's line, after ":": complete the highlighted command
 - `↑ ↓`: panel's line, after ":": pick a command; else between the settings, the tabs and the line
 - `← →`: panel, on the tabs (↑ from the first row): switch tab

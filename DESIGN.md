@@ -533,3 +533,49 @@ its Publish run, since hill's lock takes hill-ops's packages from PyPI. A
 quiet week pushes nothing, a newer dependency in the lock alone included.
 A check that fails, CI that's red or a release that doesn't go is
 logged, and the next repo still goes.
+
+**2026-10-27 · The strip files in every project, through new-item.**
+Claude in the strip offered work items only in hill-ops and the apps whose
+profile names a work folder, numbered from the folder and never committed:
+two machines could take one number, and an item waited for a session to
+commit it. To make the strip a small desk (work item 034), it files in
+every repo in `~/projects` with a `work/` folder, through `new-item`, which
+fetches, claims the number on origin and pushes the item at once (Pierre's
+decision, 2026-10-27). hill-ops then commits and pushes the Goal and the
+README's line beside it, but never another session's change to that README.
+Claude reads only the titles of the projects that aren't the app's, so its
+first message stays short with all of them. Without `new-item`, on someone
+else's machine, filing stays as it was.
+
+**2026-10-27 · `:close` ends a conversation; Esc still doesn't.** The
+strip's Claude kept one session for as long as the strip ran, so a desk
+conversation had no end, and what it found could be left unfiled (work
+item 034). `:close` ends it: Claude stops and the next question starts a
+new session. Claude hears it's closing first, and offers the work item
+that wasn't filed, once; a second `:close` leaves it. The plan had Esc on
+an empty line do the same, but Esc closes the panel everywhere, and the
+conversation is kept for when it opens again: ending it on the same key
+would lose a conversation to a habit.
+
+**2026-10-27 · A conversation is handed over through the item.** "File
+and work on it" files the item with the conversation's gist in its Notes,
+then runs the app's own `work` command on its path, and ends the strip's
+conversation (work item 034). The panel stays open: closing it shrank
+hill-ops to its line, which the live check found wasn't needed. The new session reads the item's file, as
+any session on an item starts, rather than being handed the chat: the
+item is what outlives both. No new message on the channel: palace's
+`:work ITEM` already selects an item and starts its session. palace only
+had to find an item written since it last read the folder (its poll is
+2 s, and the command comes at once), which it now reads again on a miss.
+
+**2026-10-27 · Claude's pane takes the theme's background from tmux.**
+Claude leaves its background to the terminal, so its pane had iTerm2's
+whatever the app's theme (work item 035, from hill 092). hill-ops styles
+the pane (`window-style`), as it already did micro's, and again on each
+theme change, for micro's too. With `theme: auto`, Claude asks the
+terminal for its background (OSC 11) and tmux answers with the pane's
+style, and tells it when that changes, so Claude follows the app's theme
+with no message to it. `allow-passthrough` stays off: on, iTerm2 would
+answer with its own background. Every Textual theme's background and
+focused tint fall on the side of mid-luminance that its `dark` says, so
+the focus moving doesn't flip Claude.

@@ -1,7 +1,8 @@
 """A stand-in for claude-agent-acp in the tests. It writes every message it
 gets to $FAKE_AGENT_LOG, one per line, and answers each prompt in two
 chunks: a tip with $FAKE_TIP (or no tip), a question with $FAKE_ANSWER (or
-"echo", the question back). $FAKE_AGENT changes what it does: "login" turns
+"echo", the question back), a conversation closing with $FAKE_CLOSE (or
+"Closed."). $FAKE_AGENT changes what it does: "login" turns
 session/new down as a logged-out agent would, "permission" asks for a
 permission before answering, "exit" stops mid-answer, "hang" answers only
 once the turn is cancelled."""
@@ -23,6 +24,8 @@ def chunk(text):
 
 
 def answer(text):
+    if text.startswith("Closing"):
+        return os.environ.get("FAKE_CLOSE", "Closed.")
     if text.startswith("Question"):
         reply = os.environ.get("FAKE_ANSWER", "echo")
         return text.rpartition("Their question: ")[2] if reply == "echo" else reply

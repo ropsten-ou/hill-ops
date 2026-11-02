@@ -217,6 +217,12 @@ def test_an_answer_can_show_a_setting_or_file_a_work_item(tmp_path):
     assert parse_answer(f"No.\n{work.replace('palace', 'elsewhere')}", g, [], None, projects).work is None
     assert parse_answer(f"Untitled.\n{work.replace('Dark map.', ' ')}", g, [], None, projects).work is None
     assert parse_tip('{"tip": "x", ' + work[1:], g, []).work is None  # a tip never files one
+    # "File and work on it": kept only when the app has a work command to start the item's session.
+    handed = work[:-2] + ', "gist": "They want the map dark.", "work_on": true}}'
+    answer = parse_answer(f"Filed and started.\n{handed}", g, [], [["work", "[ITEM]", "start its session"]], projects)
+    assert answer.work.work_on and answer.work.gist == "They want the map dark."
+    assert answer.offer == "file a palace work item and work on it: Dark map"
+    assert not parse_answer(f"No work command.\n{handed}", g, [], [], projects).work.work_on
 
 
 def test_claude_hears_the_other_apps_and_the_open_work_items_and_again_when_they_change(tmp_path):
@@ -239,3 +245,6 @@ def test_claude_hears_the_other_apps_and_the_open_work_items_and_again_when_they
     (folder / "014-new.md").write_text("---\nstatus: open\n---\n# New\n\n## Goal\nIt.\n")
     again = context.news(peer, [], None, False, [micro], projects)
     assert again[0] == "Since your last message:" and "- palace 014 (open): New. It." in again
+    # A project of ~/projects with nothing to do with the app: titles only, to keep the first message short.
+    brief = Context().news(peer, [], None, True, [], [Project("arc", folder, tmp_path, brief=True)])
+    assert "- arc 012 (waiting): Dark map" in brief and "The map follows the theme." not in "\n".join(brief)

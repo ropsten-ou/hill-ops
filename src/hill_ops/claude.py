@@ -67,9 +67,10 @@ with the strip under those two; hill-ops's Layout settings set their widths.
 
 hill-ops tells you the app's keys, commands and help, and its README when it has \
 one; the keys, commands and help of the other apps it knows, as they last \
-ran; the open work items of the projects you can file in (hill-ops, and apps \
-whose profile names a work folder), each with its number, status, title \
-and the start of its Goal; the lines of its overview, the panel's first tab, when it sends one \
+ran; the open work items of the projects you can file in (hill-ops, apps \
+whose profile names a work folder, and each project in ~/projects with a work \
+folder), each with its number, status and title, and the start of its Goal \
+for hill-ops's and the apps'; the lines of its overview, the panel's first tab, when it sends one \
 (palace's: the work items that want something, then, below a rule, those \
 in progress, each with its id and, in its help, why it's there and its next \
 step), and their focus when the app says one (palace's: the projects it's \
@@ -139,11 +140,29 @@ setting to show them, unchanged), {"help": "<the title of a section of the \
 app's help>"} or {"work": {"project": "<a project you can file in>", \
 "title": "<what's wanted, in a few words>", "goal": "<what it should do, a \
 few plain sentences>", "done_when": "<how to tell it's done, a sentence>"}}: \
-hill-ops offers it, and they take it with one key. A work item is written to \
-the project's work folder, not committed; offer one only for something \
-that doesn't exist and isn't an open item already. Offer only commands the app \
+hill-ops offers it, and they take it with one key: Ret. Nothing happens until \
+they do, so never say you did it or will do it ("I'll file…", "Filed"): say \
+what Ret does ("Ret files it in mac-maint"). A work item can go in any \
+project you can file in, the one it belongs to, whatever the app; in a \
+project of ~/projects, hill-ops claims its number, commits it and pushes it at \
+once, elsewhere it writes it to the project's work folder, not committed; \
+offer one only for something that doesn't exist and isn't an open item already. \
+Add "gist": what the conversation found that the item's session should know, \
+a few plain sentences for its Notes, whenever there's more than the Goal. \
+When they want to work on it now, and the app lists a "work" command (palace \
+does), add "work_on": true: hill-ops files it, the app starts the item's own \
+session, which goes on from the item's file, and this conversation ends; so \
+put in the gist all it needs. Offer only commands the app \
 lists, with arguments as its help describes them, and never a setting's \
-value now."""
+value now.
+
+A message that starts with "Closing" says they're ending the conversation \
+(:close); your session ends with it. If something you discussed doesn't \
+exist yet, isn't an open item and wasn't filed (the log's work.filed events \
+say what was; an item you offered isn't filed until they take it), say so in \
+a line and end with its {"work": …} offer, as for a \
+question; they take it with one key, or :close again to leave it. Else \
+answer just "Closed."."""
 
 
 def command() -> list[str]:
@@ -180,6 +199,9 @@ class Answer:
     """A setting to show in the panel, unchanged."""
     work: Draft | None = None
     """A work item to file."""
+    handover: tuple[str, Path] | None = None
+    """A work item just filed, to work on: its name ("demo 001") and file,
+    for the app's `work` command."""
 
     @property
     def offer(self) -> str | None:
@@ -195,7 +217,10 @@ class Answer:
             group, setting = self.show
             return f"show {group.name} → {setting.label}"
         if self.work is not None:
-            return f"file a {self.work.project.name} work item: {self.work.title}"
+            then = " and work on it" if self.work.work_on else ""
+            return f"file a {self.work.project.name} work item{then}: {self.work.title}"
+        if self.handover is not None:
+            return f"work on {self.handover[0]}: its session in Claude's pane"
         return None
 
 
@@ -207,6 +232,10 @@ class Draft:
     title: str
     goal: str
     done_when: str = ""
+    gist: str = ""
+    """What the conversation found, for the item's Notes."""
+    work_on: bool = False
+    """Hand it over once filed: the app's `work` command starts its session."""
 
 
 def read_sessions(current: Path | None) -> list[tuple[str, list[dict]]]:
@@ -407,9 +436,14 @@ def _docs_lines(docs: AppDocs) -> list[str]:
 
 
 def _work_lines(project: Project, items: list[Item]) -> list[str]:
-    """A project's open work items, as Claude reads them."""
+    """A project's open work items, as Claude reads them: with the start of
+    their Goal, or for a brief project their title alone."""
     lines = [f"\nOpen work items of {project.name}, which you can file in, as they are now:"]
-    lines += [f"- {project.name} {i.number} ({i.status}): {i.title}. {i.goal}".rstrip() for i in items]
+    lines += [
+        f"- {project.name} {i.number} ({i.status}): {i.title}" if project.brief
+        else f"- {project.name} {i.number} ({i.status}): {i.title}. {i.goal}".rstrip()
+        for i in items
+    ]
     if not items:
         lines.append("- none")
     return lines
@@ -461,6 +495,11 @@ def tip_prompt(why: str | None, news: list[str]) -> str:
 def question_prompt(question: str, news: list[str]) -> str:
     """A message with your question, after what's new (Context.news)."""
     return "\n".join(["Question.", *news, "", f"Their question: {question}"])
+
+
+def closing_prompt(news: list[str]) -> str:
+    """A message saying they're closing the conversation, after what's new."""
+    return "\n".join(["Closing.", *news])
 
 
 def parse_tip(text: str, groups: list[Group], sections: list[str], commands: list | None = None) -> Answer | None:
@@ -541,7 +580,7 @@ def _offer(
         return None, section, None, None, None
     if (show := _shown_setting(found.get("show"), groups)) is not None:
         return None, None, None, show, None
-    return None, None, None, None, _draft(found.get("work"), projects)
+    return None, None, None, None, _draft(found.get("work"), projects, commands or [])
 
 
 def _shown_setting(proposed: Any, groups: list[Group]) -> tuple[Group, Setting] | None:
@@ -556,16 +595,21 @@ def _shown_setting(proposed: Any, groups: list[Group]) -> tuple[Group, Setting] 
     return None
 
 
-def _draft(proposed: Any, projects: list[Project]) -> Draft | None:
+def _draft(proposed: Any, projects: list[Project], commands: list) -> Draft | None:
     """A work item Claude offers, if it names a project hill-ops can file in,
-    with a title and a goal."""
+    with a title and a goal; to work on at once only if the app has a
+    `work` command among `commands`."""
     if not isinstance(proposed, dict):
         return None
     project = next((p for p in projects if p.name == proposed.get("project")), None)
-    title, goal, done = (proposed.get(k) for k in ("title", "goal", "done_when"))
+    title, goal, done, gist = (proposed.get(k) for k in ("title", "goal", "done_when", "gist"))
     if project is None or not isinstance(title, str) or not title.strip() or not isinstance(goal, str) or not goal.strip():
         return None
-    return Draft(project, clean_title(title), goal.strip(), done.strip() if isinstance(done, str) else "")
+    work_on = proposed.get("work_on") is True and any(c and c[0] == "work" for c in commands)
+    return Draft(
+        project, clean_title(title), goal.strip(), done.strip() if isinstance(done, str) else "",
+        " ".join(gist.split()) if isinstance(gist, str) else "", work_on,
+    )
 
 
 def _command(proposed: Any, commands: list) -> str | None:

@@ -376,7 +376,7 @@ def test_the_command_line_narrows_completes_and_runs(env):
         return shown, lines
 
     shown, lines = run_panel(env, script)
-    assert shown == [":", 5, True, 1, ":settings ", 2]  # hill-ops's :set and :toggle too
+    assert shown == [":", 6, True, 1, ":settings ", 2]  # hill-ops's :set, :toggle and :close too
     assert lines == [{"line": "settings preview"}]
 
 
@@ -393,7 +393,7 @@ def test_the_panels_line_runs_a_command_after_a_colon_and_stays_open(env, agent_
         talk_hidden = []
         await pilot.press(":")
         talk_hidden.append(screen.has_class("-commanding"))
-        await pilot.press("up", "up", "up", "tab", "enter")  # settings, before hill-ops's :set and :toggle
+        await pilot.press("up", "up", "up", "up", "tab", "enter")  # settings, before hill-ops's :set, :toggle and :close
         await until(lambda: lines, "the command")
         said = [[(s.who, s.text) for s in panel.talk.said]]
         await pilot.press(*"hi", "enter")  # no colon: a question
@@ -1429,6 +1429,55 @@ def test_an_app_runs_programs_beside_it_and_one_over_them(env):
     assert "a.md" not in log.path.read_text()  # the program's name, not its arguments
 
 
+def styled(pane, colors):
+    """The tmux call that gives `pane` these backgrounds, or the terminal's for None."""
+    if colors is None:
+        return ("set", "-p", "-u", "-t", pane, "window-style", ";", "set", "-p", "-u", "-t", pane, "window-active-style")
+    return ("set", "-p", "-t", pane, "window-style", colors[0], ";", "set", "-p", "-t", pane, "window-active-style", colors[1])
+
+
+def test_claudes_pane_takes_the_apps_theme_background_and_follows_it(env):
+    Path(env.profile).write_text(THEMED)
+    settings = env.root / "demo" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"theme": "rose-pine"}))
+
+    async def script(panel, pilot, tmux):
+        def theme(name):
+            settings.write_text(json.dumps({"theme": name}))  # as the panel writes it
+            groups, _ = hill_ops.panel.settings_groups(panel.prefs, "demo", lambda: [name], panel.setting_changed)
+            look = next(g for g in groups if g.id == "look")
+            look.on_change(look.settings[0], name)
+
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]},
+                  claude={"name": "Claude", "argv": ["demo", "claude"]})
+        await until(lambda: panel.layout.side.get("claude") is not None, "the side panes")
+        view, claude = [c for c in tmux.calls if c[0] == "new-window"]
+        assert "COLORFGBG=15;0" in claude and not any(a.startswith("COLORFGBG=") for a in view)
+        dark = panel.pane_colors()
+        assert styled("%11", dark) in tmux.calls  # Claude's, rose-pine's
+        assert not [c for c in tmux.calls if c[:4] == ("set", "-p", "-t", "%10")]  # the view draws its own
+        demo.send("over", name="micro", argv=["micro", "a.md"])
+        await until(lambda: panel.layout.over is not None, "micro over them")
+        assert styled("%12", dark) in tmux.calls
+        theme("catppuccin-latte")
+        light = panel.pane_colors()
+        assert light != dark and styled("%11", light) in tmux.calls and styled("%12", light) in tmux.calls
+        theme("ansi-dark")
+        assert panel.pane_colors() is None
+        assert styled("%11", None) in tmux.calls and styled("%12", None) in tmux.calls
+        calls = len(tmux.calls)
+        panel.follow_theme()  # the same theme again: nothing to change
+        assert not [c for c in tmux.calls[calls:] if c[0] == "set"]
+        demo.close()
+        await task
+
+    run_panel(env, script)
+
+
 def test_claude_sits_beside_the_settings_under_the_claude_pane(env):
     async def script(panel, pilot, tmux):
         demo = Client(env.socket, "demo", env.profile)
@@ -1705,7 +1754,7 @@ def test_claude_files_a_work_item_in_a_project(env, agent_log, monkeypatch):
         await pilot.pause()
         offered = keys_shown(panel)[0]
         await pilot.press("enter")
-        await until(lambda: panel.talk.said[-1].who == "hill", "filed")
+        await until(lambda: panel.talk.said[-1].who == "hill" and not panel.talk.said[-1].waiting, "filed")
         demo.close()
         await task
         return offered, panel.talk.said[-1].text
@@ -1718,6 +1767,238 @@ def test_claude_files_a_work_item_in_a_project(env, agent_log, monkeypatch):
     assert {"event": "work.filed", "project": "demo"} in [{k: e.get(k) for k in ("event", "project")} for e in events_of(log)]
     assert "Dark map" not in log.path.read_text()
     assert "Open work items of demo" in "\n".join(prompts(agent_log))
+
+
+def test_file_and_work_on_it_hands_the_item_over_to_the_apps_work_command(env, agent_log, monkeypatch):
+    work = env.root / "demo-work"
+    work.mkdir()
+    Path(env.profile).write_text('work = "${DEMO_HOME}-work"\n' + PROFILE)
+    draft = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme.",
+             "gist": "They read at night; palace's theme is dark already.", "work_on": True}
+    monkeypatch.setenv("FAKE_ANSWER", "demo can't yet.\n" + json.dumps({"work": draft}))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        lines = []
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        demo.hello["commands"] = [*COMMANDS, ["work", "[ITEM]", "the item's session in Claude's pane"]]
+        demo.on("command", lines.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("a dark map please"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        offered = keys_shown(panel)[0]
+        await pilot.press("enter")
+        await until(lambda: lines, "the work command")
+        await until(lambda: panel.talk.said[-1].text.startswith("Filed"), "the filing said")
+        await pilot.pause()
+        ended = (panel.agent, [s.text for s in panel.talk.said], panel.panel() is not None)
+        demo.close()
+        await task
+        return offered, lines, ended
+
+    offered, lines, (agent, said, still_open) = run_panel(env, script, log)
+    item = work / "001-dark-map.md"
+    assert offered == ("Ret", "file a demo work item and work on it: Dark map")
+    assert lines == [{"line": f"work {item}"}]
+    assert "from the strip's conversation: They read at night; palace's theme is dark already." in item.read_text()
+    # Live, 2026-10-27 (mac-maint 004): the hand-over closed the panel, which wasn't needed.
+    assert agent is None and still_open
+    assert said[0].startswith("Conversation with Claude closed") and said[1] == "Handed over to demo 001's session"
+    assert said[2].startswith("Filed demo 001, Dark map")
+
+
+def test_a_filed_item_is_offered_to_work_on_when_claude_didnt_say_so(env, agent_log, monkeypatch):
+    # Live, 2026-10-27: Claude filed mac-maint 003 with a gist but no work_on, so no session started.
+    work = env.root / "demo-work"
+    work.mkdir()
+    Path(env.profile).write_text('work = "${DEMO_HOME}-work"\n' + PROFILE)
+    draft = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}
+    monkeypatch.setenv("FAKE_ANSWER", "Ret files it.\n" + json.dumps({"work": draft}))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        lines = []
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        demo.hello["commands"] = [*COMMANDS, ["work", "[ITEM]", "the item's session in Claude's pane"]]
+        demo.on("command", lines.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("a dark map please"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        await pilot.press("enter")
+        await until(lambda: panel.talk.said[-1].who == "hill" and not panel.talk.said[-1].waiting, "filed")
+        await pilot.pause()
+        offered, sent_by_then = keys_shown(panel)[0], list(lines)
+        await pilot.press("enter")
+        await until(lambda: lines, "the work command")
+        await until(lambda: panel.agent is None, "the conversation ended")
+        await pilot.pause()
+        agent, said, still_open = panel.agent, [s.text for s in panel.talk.said], panel.panel() is not None
+        demo.close()
+        await task
+        return offered, sent_by_then, lines, (agent, said, still_open)
+
+    offered, sent_by_then, lines, (agent, said, still_open) = run_panel(env, script, log)
+    assert offered == ("Ret", "work on demo 001: its session in Claude's pane")
+    assert sent_by_then == [] and lines == [{"line": f"work {work / '001-dark-map.md'}"}] and agent is None
+    assert still_open and said[1:] == ["Handed over to demo 001's session"]
+
+
+def test_close_offers_to_file_what_was_discussed_then_ends_the_conversation(env, agent_log, monkeypatch):
+    work = env.root / "demo-work"
+    work.mkdir()
+    Path(env.profile).write_text('work = "${DEMO_HOME}-work"\n' + PROFILE)
+    draft = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}
+    monkeypatch.setenv("FAKE_CLOSE", "The dark map isn't filed.\n" + json.dumps({"work": draft}))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("a dark map please"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: panel.talk.said[-1].text.startswith("The dark map") and not panel.talk.said[-1].waiting, "the offer")
+        await pilot.pause()
+        offered = keys_shown(panel)[0]
+        await pilot.press("enter")
+        await until(lambda: panel.talk.said[-1].who == "hill" and not panel.talk.said[-1].waiting, "filed")
+        await pilot.press(*typed(":close"), "enter")  # once offered, :close again ends it
+        await until(lambda: ended(panel), "closed")
+        demo.close()
+        await task
+        return offered
+
+    offered = run_panel(env, script, log)
+    assert offered == ("Ret", "file a demo work item: Dark map")
+    assert (work / "001-dark-map.md").exists()
+    asked = [p.split("\n")[0] for p in prompts(agent_log)]
+    assert asked.count("Closing.") == 1
+    assert "claude.close" in [e["event"] for e in events_of(log)]
+
+
+def test_a_filing_that_ends_after_the_panel_closed_says_so_on_the_strips_line(env, agent_log, monkeypatch):
+    import time
+
+    import hill_ops.panel
+
+    work = env.root / "demo-work"
+    work.mkdir()
+    Path(env.profile).write_text('work = "${DEMO_HOME}-work"\n' + PROFILE)
+    draft = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}
+    monkeypatch.setenv("FAKE_CLOSE", "The dark map isn't filed.\n" + json.dumps({"work": draft}))
+    filing = hill_ops.panel.file_item
+
+    def slow(*args):  # new-item fetching and pushing
+        time.sleep(1.5)
+        return filing(*args)
+
+    monkeypatch.setattr(hill_ops.panel, "file_item", slow)
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("a dark map please"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: panel.talk.said[-1].text.startswith("The dark map") and not panel.talk.said[-1].waiting, "the offer")
+        await pilot.press("enter", *typed(":close"), "enter")  # closed while it files
+        await until(lambda: ended(panel), "closed")
+        filed_by_then = (work / "001-dark-map.md").exists()
+        await until(lambda: panel.talk.said[-1].text.startswith("Filed demo 001"), "the filing said in the panel")
+        await pilot.press("escape")
+        await until(lambda: panel.panel() is None, "the panel closed")
+        demo.close()
+        await task
+        return filed_by_then
+
+    assert run_panel(env, script, log) is False  # the race: closed before the filing ended
+
+
+def test_close_with_nothing_to_file_ends_on_claudes_answer(env, agent_log):
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("where is the theme"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: ended(panel), "closed")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    assert [p.split("\n")[0] for p in prompts(agent_log)].count("Closing.") == 1
+
+
+def test_close_with_an_offer_not_taken_says_so_without_asking_claude(env, agent_log, monkeypatch):
+    # Live, 2026-10-27: Claude said "I'll file a test item", the offer wasn't taken, and :close ended it unfiled.
+    work = env.root / "demo-work"
+    work.mkdir()
+    Path(env.profile).write_text('work = "${DEMO_HOME}-work"\n' + PROFILE)
+    draft = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}
+    monkeypatch.setenv("FAKE_ANSWER", "I'll file it.\n" + json.dumps({"work": draft}))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("file a dark map item"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: panel.talk.said[-1].who == "hill", "the reminder")
+        reminder, offer = panel.talk.said[-1].text, panel.talk.offer()
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: ended(panel), "closed")
+        demo.close()
+        await task
+        return reminder, offer
+
+    reminder, offer = run_panel(env, script, log)
+    assert reminder == "Not filed yet: Ret files demo's Dark map; :close again leaves it"
+    assert offer == "file a demo work item: Dark map"
+    assert not any(p.startswith("Closing") for p in prompts(agent_log))
+    assert not (work / "001-dark-map.md").exists()
+
+
+def test_close_with_nothing_asked_ends_at_once(env, agent_log):
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: ended(panel), "closed")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    assert not any(p.startswith("Closing") for p in prompts(agent_log))
+
+
+def ended(panel):
+    """The conversation ended, the panel still open and saying so."""
+    said = panel.talk.said
+    return (panel.panel() is not None and panel.agent is None and panel.talk.last is None
+            and bool(said) and said[0].text == "Conversation with Claude closed: the next question starts a new one")
+    assert [e for e in events_of(log) if e["event"] == "command"][-1].get("app") == "hill"
 
 
 def test_claude_shows_where_a_setting_is(env, agent_log, monkeypatch):

@@ -17,6 +17,7 @@ from .profiles import ProfileError, load, profiles_dir
 HILL_COMMANDS = [
     ["set", "SETTING VALUE", "change a setting: SETTING is its `:set` name, VALUE one of its choices"],
     ["toggle", "SETTING", "change a setting to its next value, round to the first"],
+    ["close", "", "end the conversation with Claude, which first offers to file what was discussed and not filed"],
 ]
 """hill-ops's own commands, on every app's line, as the reference lists them."""
 

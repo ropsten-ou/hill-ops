@@ -87,7 +87,8 @@ def test_a_program_over_the_side_panes_and_back(lab):
     tmux, layout = lab
     layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
     view, claude = layout.side["view"][1], layout.side["claude"][1]
-    pane = layout.open_over(Side("micro", ("sh", "-c", "exit 3")), ("bg=#121212", "bg=#272727"))
+    layout.style(("bg=#121212", "bg=#272727"), dark=True)
+    pane = layout.open_over(Side("micro", ("sh", "-c", "exit 3")))
     assert pane is not None
     asyncio.run(asyncio.wait_for(tmux.wait(over_channel(pane)), 10))  # it has exited, through the relay
     assert tmux.run("display", "-p", "-t", pane, "#{@hill-status}") == "3"
@@ -120,6 +121,49 @@ def test_the_editor_hears_how_wide_the_claude_pane_was(lab):
             break
         asyncio.run(asyncio.sleep(0.1))
     assert tmux.run("display", "-p", "-t", pane, "#{@seen}") == "60"
+
+
+def styles(tmux, pane):
+    """`pane`'s own background without the focus and with it; blanks for the terminal's."""
+    return [tmux.run("show", "-pv", "-t", pane, style) for style in ("window-style", "window-active-style")]
+
+
+DARK, LIGHT = ["bg=#121212", "bg=#272727"], ["bg=#fafafa", "bg=#eeeeee"]
+SAYS_COLORFGBG = ("sh", "-c", 'tmux set -p -t "$TMUX_PANE" @seen "$COLORFGBG"; sleep 600')
+"""A side program that leaves its COLORFGBG on its pane: without -t, on the one with the focus."""
+
+
+def test_the_claude_pane_and_one_over_it_take_the_themes_background(lab):
+    tmux, layout = lab
+    layout.style(tuple(DARK), dark=True)
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SAYS_COLORFGBG))
+    view, claude = layout.side["view"][1], layout.side["claude"][1]
+    assert styles(tmux, claude) == DARK and styles(tmux, view) == ["", ""]  # the view draws its own
+    for _ in range(50):
+        if tmux.run("display", "-p", "-t", claude, "#{@seen}"):
+            break
+        asyncio.run(asyncio.sleep(0.1))
+    assert tmux.run("display", "-p", "-t", claude, "#{@seen}") == "15;0"  # dark, until tmux answers Claude
+    layout.set_side(Side("preview", SLEEP), Side("Claude 2", SLEEP))  # the first out of sight
+    second = layout.side["claude"][1]
+    over = layout.open_over(Side("micro", SLEEP))
+    layout.style(tuple(LIGHT), dark=False)
+    assert [styles(tmux, p) for p in (claude, second, over, view)] == [LIGHT, LIGHT, LIGHT, ["", ""]]
+    layout.style(None, dark=False)  # an ansi theme: the terminal's
+    assert [styles(tmux, p) for p in (claude, second, over)] == [["", ""]] * 3
+
+
+def test_a_light_theme_starts_claude_light(lab):
+    tmux, layout = lab
+    layout.style(tuple(LIGHT), dark=False)
+    layout.set_side(None, Side("Claude", SAYS_COLORFGBG))
+    claude = layout.side["claude"][1]
+    for _ in range(50):
+        if tmux.run("display", "-p", "-t", claude, "#{@seen}"):
+            break
+        asyncio.run(asyncio.sleep(0.1))
+    assert tmux.run("display", "-p", "-t", claude, "#{@seen}") == "0;15"
+    assert styles(tmux, claude) == LIGHT
 
 
 def test_panes_the_app_no_longer_runs_stop(lab):
