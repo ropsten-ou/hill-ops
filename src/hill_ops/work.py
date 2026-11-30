@@ -3,23 +3,39 @@ file in, and a new one filed when what you want doesn't exist yet.
 
 A project is hill-ops itself, an app whose profile names a work folder
 (`work = "~/projects/hill/work"`), or, where `~/projects/new-item` exists,
-each repo in `~/projects` with a `work/` folder. An item is a Markdown file
+each repo in `~/projects` with a `work/` folder. Where `~/projects/new-project`
+exists too, a folder there with `work/` and no repo is listed as not a project
+yet, never filed in, and `make_project` runs new-project, which makes it one
+(or a new one): its repo, its GitHub repo and its row in the projects table,
+pushed. hill-ops never makes a project by itself. An item is a Markdown file
 there, `NNN-slug.md`, with `status:`, `since:` and `created:` frontmatter, a
 title and the sections Goal, Notes and Done when; the folder's README lists
 the open ones, a line each. In a repo of `~/projects`, `new-item` claims the
-number, commits the item and pushes it at once; hill-ops then writes the
-Goal, Notes and Done when and the README's line, commits them and pushes
-them too. Elsewhere hill-ops writes the item and its line, and never
-commits: the item's own session, or you, does.
+number, writes the item and its README line, commits them and pushes them
+at once, in one commit; the Goal and Done when the strip's Claude proposed,
+and the conversation's gist, go in its Notes through `--notes`, as facts,
+and hill-ops never edits the item after: its Goal and plan are its own
+session's (work/056). Elsewhere hill-ops writes
+the item, with its Goal and Done when, and its line, and never commits:
+the item's own session, or you, does.
+
+An item filed through new-item adds a row to `~/projects/goes/<host>.jsonl`,
+`{at, kind: "filed", item}`, `item` its path from ~/projects, beside
+palace's go rows: filing is your input (you take Claude's offer), credited
+by its item (hill work/129). ~/projects/sync commits that file.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import socket
 import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 CLOSED = ("done", "dropped")
@@ -27,12 +43,19 @@ CLOSED = ("done", "dropped")
 GOAL_LENGTH = 200
 """How much of an item's Goal Claude reads."""
 TITLE_LENGTH = 80
-GIT_WAIT = 120
-"""How long a git command, a push included, may take."""
+DRAFTED = "- Goal, as the strip's conversation put it: "
+"""The Notes line of the Goal the strip's Claude drafted, filed through
+new-item; Claude reads it as the Goal until the item's session writes one."""
 NEW_ITEM_WAIT = 480
 """How long new-item may take: a fetch, then up to three rounds of push
 and fetch when origin moves on, at 60 seconds each (~/projects/sync's
 NET_TIMEOUT)."""
+NEW_PROJECT_WAIT = 600
+"""How long new-project may take: gh makes the GitHub repo, git pushes the
+project, then the projects repo is fetched, brought up to origin and pushed."""
+PROJECT_NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+MACHINE = re.compile(r"[a-z]+")  # new-project's --where: both, or one machine's name
+"""A project's folder, as new-project takes it: lowercase words joined by -."""
 
 
 @dataclass(frozen=True)
@@ -46,6 +69,18 @@ class Project:
     brief: bool = False
     """Claude hears only the number, status and title of its items, so
     that its first message stays short with every project's."""
+    made: bool = True
+    """False for a folder of `~/projects` with `work/` and no repo: not a
+    project yet, never filed in until new-project makes it one."""
+
+
+@dataclass(frozen=True)
+class Made:
+    """A project new-project made, or finished: its folder, and what it said
+    became of it ("pushed", "no GitHub repo: …", "not in the table: …")."""
+
+    folder: Path
+    note: str
 
 
 @dataclass(frozen=True)
@@ -84,15 +119,48 @@ def projects_dir() -> Path:
 
 
 def desk_projects() -> list[Project]:
-    """Each repo in ~/projects with a `work/` folder, by name; none without
-    ~/projects/new-item, which claims their numbers."""
+    """Each repo in ~/projects with a `work/` folder, by name, and, where
+    ~/projects/new-project can make them projects, each folder with `work/`
+    and no repo, not `made`; none without ~/projects/new-item, which claims
+    their numbers."""
     root = projects_dir()
     if not (root / "new-item").is_file():
         return []
-    return [
-        Project(d.name, d / "work", d, brief=True)
-        for d in sorted(root.iterdir()) if (d / "work").is_dir() and (d / ".git").exists()
-    ]
+    unmade = can_make_projects()
+    found = []
+    for d in sorted(root.iterdir()):
+        if not (d / "work").is_dir():
+            continue
+        if (d / ".git").exists():
+            found.append(Project(d.name, d / "work", d, brief=True))
+        elif unmade:
+            found.append(Project(d.name, d / "work", None, brief=True, made=False))
+    return found
+
+
+def can_make_projects() -> bool:
+    """Whether ~/projects/new-project is there to make projects with."""
+    return (projects_dir() / "new-project").is_file()
+
+
+def make_project(name: str, what: str, where: str = "both") -> Made:
+    """Make `name` a project of ~/projects, or finish one half made, with
+    new-project: `what` it is, for its row in the table, and `where`, both
+    or one machine. Its last line says what became of it; that line is the
+    OSError's when it refused or failed (exit 2 or 1), and the note when it
+    made the project, pushed or not. Blocks while it pushes."""
+    try:
+        done = subprocess.run(
+            [str(projects_dir() / "new-project"), name, "--what", what, "--where", where],
+            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=NEW_PROJECT_WAIT,
+        )
+    except subprocess.TimeoutExpired:
+        raise OSError(f"new-project took too long; run it again to finish {name}") from None
+    said = done.stdout.strip().splitlines()[-1:] or [""]
+    folder, _, note = said[0].partition(": ")
+    if done.returncode or not note:
+        raise OSError(note or done.stderr.strip() or f"new-project ended with {done.returncode}")
+    return Made(Path(folder), note)
 
 
 def open_items(project: Project) -> list[Item]:
@@ -113,8 +181,10 @@ def read_item(path: Path) -> Item:
     text = path.read_text(encoding="utf-8", errors="replace")
     status = re.search(r"^status:\s*(\S+)", text, re.M)
     title = re.search(r"^# (.+)$", text, re.M)
-    goal = re.search(r"^## Goal\n(.+?)(?:\n## |\Z)", text, re.M | re.S)
+    goal = re.search(r"^## Goal\n(.*?)(?=^## |\Z)", text, re.M | re.S)
     goal_text = " ".join(goal.group(1).split()) if goal else ""
+    if not goal_text and (drafted := re.search(rf"^{re.escape(DRAFTED)}(.+)$", text, re.M)):
+        goal_text = drafted.group(1).strip()  # filed from the strip, its Goal not written yet (work/056)
     if len(goal_text) > GOAL_LENGTH:
         goal_text = goal_text[:GOAL_LENGTH - 1].rstrip() + "…"
     return Item(path.name[:3], path.name, status.group(1) if status else "", title.group(1).strip() if title else "", goal_text)
@@ -132,12 +202,14 @@ def file_item(
     """File a new open item and its line in the folder's README: through
     new-item in a project of ~/projects, else numbered after the last and
     not committed. The `gist` of the conversation, if any, is a line in its
-    Notes. Raises OSError if no item was made; once new-item made one, what
-    went wrong after is in the note. Blocks while new-item fetches and
-    pushes."""
+    Notes. Raises OSError if no item was made; once new-item made one, its
+    note says what became of it in git ("pushed", "not pushed: …"). Blocks
+    while new-item fetches and pushes."""
+    if not project.made:
+        raise OSError(f"{project.name} isn't a project yet: make it one first")
     today = today or date.today()
     where = f"on {app}" if app else "with no app on the channel"
-    talk = f"- {today}: from the strip's conversation: {gist}\n" if gist else ""
+    talk = f"- {today}: from the strip's conversation: {' '.join(gist.split())}\n" if gist.strip() else ""
     if project.repo is not None and (new_item := projects_dir() / "new-item").is_file():
         return _claim(new_item, project, title, goal, done_when, where, today, talk)
     numbers = [int(p.name[:3]) for p in project.folder.glob("[0-9][0-9][0-9]-*") if p.name[:3].isdigit()]
@@ -158,55 +230,63 @@ def file_item(
 def _claim(
     new_item: Path, project: Project, title: str, goal: str, done_when: str, where: str, today: date, talk: str,
 ) -> Filed:
-    """new-item claims the number and commits and pushes the bare item; then
-    its Goal, Notes, Done when and README line, committed, and pushed when
-    the item was. The README's line stays uncommitted when the file holds
-    other changes, which aren't ours to commit."""
+    """new-item claims the number, writes the item and its README line, and
+    commits and pushes them, in one commit; what the strip knows goes in
+    through `--notes`, as facts in the Notes: where it was filed, the Goal
+    and Done when its Claude proposed, the conversation's gist. The Goal and
+    the plan are the item's own session's (work/056), so
+    hill-ops never edits the item after new-item filed it."""
     repo = project.repo
     assert repo is not None
-    try:
-        done = subprocess.run(
-            [str(new_item), str(repo), slug(title), "--title", title],
-            capture_output=True, text=True, timeout=NEW_ITEM_WAIT,
-        )
-    except subprocess.TimeoutExpired:
-        raise OSError(f"new-item took too long; look in {project.folder} for an item it may have made") from None
+    lines = [f"- {today}: filed from hill-ops's strip by Claude, {where}."]
+    lines.append(f"{DRAFTED}{' '.join(goal.split())}")
+    if done_when.strip():
+        lines.append(f"- Done when, as it put it: {' '.join(done_when.split())}")
+    with tempfile.TemporaryDirectory() as folder:
+        notes = Path(folder) / "notes.md"
+        notes.write_text("\n".join(lines) + "\n" + talk, encoding="utf-8")
+        try:
+            done = subprocess.run(
+                [str(new_item), str(repo), slug(title), "--title", title, "--notes", str(notes)],
+                capture_output=True, text=True, timeout=NEW_ITEM_WAIT,
+            )
+        except subprocess.TimeoutExpired:
+            raise OSError(f"new-item took too long; look in {project.folder} for an item it may have made") from None
     said = done.stdout.strip().splitlines()[-1:] or [""]
     path, _, note = said[0].partition(": ")
     if done.returncode or not path:
         raise OSError((done.stderr or done.stdout).strip() or f"new-item ended with {done.returncode}")
     path = Path(path)
-    readme = project.folder / "README.md"
-    try:
-        text = path.read_text(encoding="utf-8")
-        text = re.sub(r"^next: .*$", "next: Write the plan.", text, count=1, flags=re.M)
-        text = text.replace("## Goal\n", f"## Goal\n{goal}\n", 1)
-        text = re.sub(r"(## Notes\n(?:- .*\n)*)", lambda m: f"{m.group(1)}- {today}: filed from hill-ops's strip by Claude, {where}.\n{talk}", text, count=1)
-        text = text.replace("## Done when\n", f"## Done when\n{done_when or 'To decide.'}\n", 1)
-        path.write_text(text, encoding="utf-8")
-        listed = _git(repo, "diff", "--quiet", "--", str(readme)).returncode == 0
-        _list(readme, f"- [{path.name[:3]}]({path.name}) open: {title}")
-        files = [str(path), *([str(readme)] if listed else [])]
-        if _git(repo, "add", "--", *files).returncode or _git(
-            repo, "commit", "-q", "-m", f"work/{path.name[:3]}: its Goal and Done when, filed from hill-ops's strip", "--", *files,
-        ).returncode:
-            return Filed(path, f"{note}; its Goal is written, not committed")
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return Filed(path, f"{note}; its Goal isn't written: {e}")
-    if not listed:
-        note += "; its line in work/README.md isn't committed: the file has other changes"
-    if note.startswith("pushed"):
-        try:
-            pushed = _git(repo, "push", "-q").returncode == 0
-        except subprocess.TimeoutExpired:
-            pushed = False
-        if not pushed:
-            note += "; its Goal isn't pushed yet"
+    _record_filed(path)
     return Filed(path, note)
 
 
-def _git(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, timeout=GIT_WAIT)
+def _this_host() -> str:
+    """This machine's name as ~/projects's scripts write it: `mac` on macOS,
+    else the host's short name (palace's go.this_host)."""
+    return "mac" if sys.platform == "darwin" else socket.gethostname().split(".")[0]
+
+
+def _record_filed(path: Path) -> None:
+    """Add `{at, kind: "filed", item}` to ~/projects/goes/<host>.jsonl for
+    an item new-item filed at `path`; nothing for a path that isn't
+    `<project>/work/<file>` under ~/projects, nor where the row can't be
+    written, which never stops the filing."""
+    root = projects_dir()
+    try:
+        item = path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return
+    parts = item.split("/")
+    if len(parts) != 3 or parts[1] != "work":
+        return
+    row = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "kind": "filed", "item": item}
+    try:
+        (root / "goes").mkdir(exist_ok=True)
+        with (root / "goes" / f"{_this_host()}.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
 
 
 def _list(readme: Path, line: str) -> None:

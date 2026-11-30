@@ -14,6 +14,7 @@ the same program that isn't running, else a new one.
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
 import shutil
@@ -26,12 +27,16 @@ from pathlib import Path
 from hill_client import SOCKET
 
 from . import instances
-from .events import EventLog, prune
+from .events import EventLog, prune, version_words
 from .instances import INSTANCE, Instance
 from .paths import runtime_dir
 
 CONFIG = Path(__file__).with_name("tmux.conf")
 SESSION = "hill"
+_SMALLEST = (20, 10)
+"""The size the detached session starts at, at least: a terminal can report
+less as it starts (Termux said 129x2, work/049), too small to split off the
+strip. Attaching sizes the window to the terminal anyway."""
 
 
 def run(argv: list[str], choice: str | None = None, name: str | None = None) -> int:
@@ -54,7 +59,13 @@ def run(argv: list[str], choice: str | None = None, name: str | None = None) -> 
         return 1
     session = Session(argv, instance)
     cols, rows = shutil.get_terminal_size()
-    session.start(cols, rows)
+    try:
+        session.start(cols, rows)
+    except RuntimeError as e:
+        session.log.record("end", status=1)
+        session.stop()
+        print(f"hill-ops: {e}", file=sys.stderr)
+        return 1
     return session.attach()
 
 
@@ -121,26 +132,32 @@ class Session:
         return subprocess.run(["tmux", "-L", self.name, *args], capture_output=True, text=True, env=env)
 
     def start(self, cols: int, rows: int) -> None:
-        """Start the server, with the app on top and the strip below."""
+        """Start the server, with the app on top and the strip below, at
+        least _SMALLEST in size. Raises RuntimeError, saying why, when tmux
+        can't split off the strip: the app never runs without it."""
         prune()
         program = _program(self.argv)
         self.instance.claim(program, tmux_socket(self.name))
-        self.log.record("start", command=program, cols=cols, rows=rows, instance=self.instance.id)
+        self.log.record("start", command=program, cols=cols, rows=rows, instance=self.instance.id,
+                        **version_words(_version()))
         runtime_dir().mkdir(mode=0o700, parents=True, exist_ok=True)
         self.run_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         env = {SOCKET: str(self.socket), "HILL_RUN": str(self.run_dir), INSTANCE: str(self.instance.path)}
         # The command goes in the environment: tmux takes an argument ending
         # in ";" for a command separator.
         app = self.tmux(
-            "-f", str(CONFIG), "new-session", "-d", "-s", SESSION, "-x", str(cols), "-y", str(rows),
+            "-f", str(CONFIG), "new-session", "-d", "-s", SESSION, "-x", str(max(cols, _SMALLEST[0])), "-y", str(max(rows, _SMALLEST[1])),
             "-c", os.getcwd(), *_env_args(env | {"HILL_ARGV": json.dumps(self.argv)}),
             "-P", "-F", "#{pane_id}", "--", sys.executable, "-m", "hill_ops", "_run",
         ).stdout.strip()
-        strip = self.tmux(
+        split = self.tmux(
             "split-window", "-v", "-d", "-l", "1", "-t", app,
             *_env_args(env | {"HILL_APP_PANE": app, "HILL_EVENTS": str(self.log.path)}),
             "-P", "-F", "#{pane_id}", "--", sys.executable, "-m", "hill_ops", "_strip",
-        ).stdout.strip()
+        )
+        strip = split.stdout.strip()
+        if split.returncode or not strip:
+            raise RuntimeError(f"no room for the strip: {split.stderr.strip() or 'tmux gave no pane'}")
         self.tmux("set", "-g", "@hill-strip", strip)
         # Resizing the window would share the new rows and columns out
         # between the panes as tmux likes; this sizes them as hill-ops asks
@@ -207,6 +224,24 @@ def _copy_command() -> str | None:
         if shutil.which("xsel"):
             return "xsel --clipboard --input"
     return None
+
+
+def _version(checkout: Path = Path(__file__).resolve().parents[2]) -> str | None:
+    """hill-ops's own version, for its start event, so a live check reads
+    which code runs (work/052), as palace's hello says its own: `git
+    describe --always --dirty` of its checkout, else the installed
+    package's version."""
+    try:
+        done = subprocess.run(["git", "-C", str(checkout), "describe", "--always", "--dirty"],
+                              capture_output=True, text=True, timeout=5)
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        return importlib.metadata.version("hill-ops")
+    except importlib.metadata.PackageNotFoundError:
+        return None
 
 
 def _program(argv: list[str]) -> str:

@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -45,16 +46,21 @@ from settings_panel import OFF_ON, Entry, Group, JsonStore, Listing, OverlayStor
 from hill_client import SOCKET, Hover, copy
 
 from . import clock
-from .claude import Answer, Context, Draft, closing_prompt, command, meta, parse_answer, parse_tip, question_prompt, shown, tip_prompt
+from .claude import (
+    Answer, Context, Draft, Making, closing_prompt, command, keep_reply, meta, parse_answer, parse_tip, question_prompt,
+    replies_path, shown, tip_prompt,
+)
 from .events import SETTING as EVENT_LOG_KEY
-from .events import EventLog, command_words, is_on, used_words
+from .events import (
+    EventLog, command_words, is_on, setting_words, settings_words, used_refused, used_words, version_words,
+)
 from .hub import Hub, Peer
 from .index import AppDocs, Found, build, remember, remembered
-from .layout import APP_WIDTH, CLAUDE_WIDTH, PANEL_CLAUDE, PANEL_HEIGHT, PANEL_SHARES, SESSION, Layout, Side, Tmux, nearest, window_size
+from .layout import APP_WIDTH, CLAUDE_WIDTH, ONE_PANE, PANEL_CLAUDE, PANEL_HEIGHT, PANEL_SHARES, SESSION, Layout, Side, Tmux, nearest, stamp, window_size
 from .instances import INSTANCE
 from .paths import config_home
 from .profiles import ProfileError, app_theme, known, register
-from .work import Project, desk_projects, file_item, hill_project
+from .work import Project, desk_projects, file_item, hill_project, make_project
 from .runner import over_channel
 from .keytree import OPEN_ACTION as TREE_ACTION
 from .keytree import check_tree, opener, sequences
@@ -77,6 +83,7 @@ STRIP_HELP = [
     ("← →", "panel, on the tabs (↑ from the first row): switch tab"),
     ("Ret", "panel's line: run the command, ask Claude, or take what it offers; question: answer it"),
     ("PgUp PgDn", "panel: scroll Claude's answer"),
+    ("Alt-w", "panel: copy the conversation with Claude, with what has scrolled off"),
     ("drag a border", "resize the panes beside it; the widths snap to Layout's steps, and are kept"),
     ("Alt-c", "panel: another tip from Claude, as a click on the tip does; help: a tip about what's shown"),
 ]
@@ -109,12 +116,14 @@ CLOCK = Setting(
 OPEN_AT_START = Setting(
     ("open_at_start",), "Open at start",
     "Open the panel as hill-ops starts, on the app's overview, the app keeping the focus; "
-    "or keep the strip to one row until it's asked for.",
+    "or keep the strip to one row until it's asked for. Never while one pane shows at a time, where it would cover the tabs.",
     OFF_ON, True,
 )
 START_WAIT = 3.0
 """Seconds to wait for the app's hello before opening the panel at start
 anyway, for an app that never says hello."""
+COPIED = "copied the conversation"
+"""What the panel says once Alt-w has copied it."""
 TIP_AFTER = 120.0
 """Seconds from the first hello to the tip offered once a session on the
 strip's line."""
@@ -132,6 +141,10 @@ RESIZE_SETTLE = 2.0
 """Seconds a new size of the window must last for the event log to have it."""
 USED_SETTLE = 2.0
 """Seconds after an app's last `used` for the run of them to go in the log."""
+TAB_MARK_LENGTH = 3
+"""How many characters of a mark an app sets on a tab are shown."""
+TAB_NAME_LENGTH = 12
+"""How many characters of a program's name its tab shows, when the app's hello doesn't name it."""
 RESIZE_CHANGE = 0.2
 """How much the window's width or height must change, as a share, for
 Claude to offer a tip about the layout: another monitor, or maximized."""
@@ -160,7 +173,7 @@ def settings_groups(
     return [group for _, group in groups], notes
 
 
-LAYOUT = [APP_WIDTH, CLAUDE_WIDTH, PANEL_HEIGHT, PANEL_CLAUDE]
+LAYOUT = [APP_WIDTH, CLAUDE_WIDTH, PANEL_HEIGHT, PANEL_CLAUDE, ONE_PANE]
 """The Layout group's settings, which each instance keeps of its own."""
 
 
@@ -262,7 +275,7 @@ def overview_listing(
 ) -> Listing | None:
     """The app's overview as a tab of the panel, if it sent one: its lines,
     each `{id, text, help}`, the text a string or `[text, style]` spans,
-    the cursor on the line the app selected; `pick(peer, entry)` hears each
+    the cursor on the line it was last on; `pick(peer, entry)` hears each
     line picked, and `move(peer, entry)` each line the cursor moves to."""
     if peer.overview is None:
         return None
@@ -282,7 +295,8 @@ def overview_entries(overview: dict) -> list[Entry]:
         if not isinstance(line, dict):
             continue
         if line.get("separator"):
-            entries.append(Entry("", separator=True))
+            label = line.get("label")
+            entries.append(Entry("", separator=True, label=label if isinstance(label, str) else ""))
             continue
         text = Text()
         spans = line.get("text")
@@ -344,11 +358,13 @@ class Panel(App):
         Binding("ctrl+q", "nothing", show=False, priority=True),
         Binding("ctrl+c", "nothing", show=False, priority=True),
         Binding("alt+c", "claude", show=False, priority=True),
+        Binding("alt+w", "copy_talk", show=False, priority=True),
     ]
     ENABLE_COMMAND_PALETTE = False
 
     def __init__(
         self, socket: Path, app_pane: str | None = None, tmux: Tmux | None = None, event_log: EventLog | None = None,
+        after: Panel | None = None,
     ) -> None:
         super().__init__()
         self.hub = Hub(socket, self.hello, self.show_keys, self.request, self.bye, self.report)
@@ -364,6 +380,23 @@ class Panel(App):
         env = {name: os.environ[name] for name in (SOCKET, "HILL_RUN", INSTANCE) if name in os.environ}
         self.layout = Layout(self.tmux, app_pane, self.pane, env | {SOCKET: str(socket)}) if app_pane else None
         """The panes of hill-ops's window."""
+        self.panes_app: str | None = None
+        """The app whose panes a crashed strip ran, until it says hello again."""
+        if after is not None and after.layout is not None:
+            # The strip that crashed (strip.py): its panes still run, and the
+            # layout it kept knows them, where they go and which shows (work/054).
+            self.layout = after.layout
+            self.panes_app = after.panes_peer.app if after.panes_peer is not None else None
+        if self.layout is not None:
+            self.layout.trace = self.trace
+        self.mouse_made: float | None = None
+        """When the last mouse move read from the terminal was made, by
+        time.monotonic() (on_event)."""
+        self.focus_seen: tuple[str, str | None] | None = None
+        self.away_since: int | None = None
+        """When the terminal's window lost the focus, in ms, while it's away."""
+        """The pane that had the focus last, as tmux reported it, the strip's
+        too, and its name then: for the trace (events.TRACE)."""
         self.window: str | None = None
         """hill-ops's window, as tmux names it ("@0")."""
         self.window_seen: tuple[int, int] | None = None
@@ -419,6 +452,12 @@ class Panel(App):
         self.untouched = False
         """Whether the panel opened at start and hasn't had the focus yet: an
         overview that comes then is the tab it shows."""
+        self.panes_peer: Peer | None = None
+        """The app that runs panes beside it, whose names the tabs take."""
+        self.tab_marks: dict[str, str] = {}
+        """A mark an app set on a tab (tab.mark), by place."""
+        self.mode_told: dict[str, str] | None = None
+        """How the window shows its panes, as the apps were last told (layout.mode)."""
         self.command_only = False
         """Whether the panel opened as the app's command line (`:`): it
         keeps the focus, as the help does, and closes once its command has
@@ -429,13 +468,51 @@ class Panel(App):
         yield Keyline(id="strip")
 
     async def on_mount(self) -> None:
+        self.record_settings("hill")
         await self.hub.start()
         self.show_keys()
         self.tick()
         if self.layout is not None:
+            self.name_log()
             self.apply_layout()
             self.run_worker(self.watch(), exit_on_error=False)
             self.set_timer(START_WAIT, self.open_at_start)
+
+    def name_log(self) -> None:
+        """Name the event log in the tmux option @hill-events while it's on,
+        for hill-client's take_focus() to write its `focus.take` lines to."""
+        if self.event_log.path is not None and is_on():
+            self.tmux.run("set", "-g", "@hill-events", str(self.event_log.path))
+        else:
+            self.tmux.run("set", "-gu", "@hill-events")
+
+    def trace(self, event: str, **fields: Any) -> None:
+        """A line of the trace of the focus (events.TRACE), with `ms`."""
+        self.event_log.record(event, None, **fields, ms=int(1000 * time.monotonic()))
+
+    def select(self, pane: str, why: str) -> None:
+        """Give the focus to `pane`, the strip's own move, traced with `why`.
+        It stamps @hill-mouse-at in the same call, as hill-client's
+        take_focus() does, so a move made before it and handled late by a
+        busy program can't take the focus back (hill work/125)."""
+        self.trace("focus.select", pane=pane, name=self.pane_names().get(pane), why=why)
+        self.tmux.run("select-pane", "-t", pane, *stamp())
+
+    def pane_names(self) -> dict[str, str]:
+        """What each pane in the window holds, by pane (Layout.names)."""
+        peer = self.hub.active
+        return self.layout.names(peer.app if peer else "the app") if self.layout is not None else {}
+
+    def trace_focus(self, pane: str) -> None:
+        """tmux says `pane` has the focus now: a `focus` line, with the pane
+        it left, by its name then, and whether that one is still in the
+        window: one hidden or ended can't keep the focus (hill work/125)."""
+        left, left_name = self.focus_seen or (None, None)
+        names = self.pane_names()
+        name, left_name = names.get(pane), names.get(left, left_name)  # the app's has its name once it said hello
+        shown = self.layout.shown() if self.layout is not None else set()
+        self.trace("focus", pane=pane, name=name, left=left, left_name=left_name, left_shown=left in shown)
+        self.focus_seen = (pane, name)
 
     async def on_unmount(self) -> None:
         self.event_log.flush()
@@ -455,7 +532,8 @@ class Panel(App):
         else:
             keys = [Key(k[0], k[1], f"app.remote({k[2]!r})" if len(k) > 2 and k[2] else None) for k in peer.keys]
         notes = [Key("!", text) for text in self.notes]
-        self.query_one("#strip", Keyline).set_keys(*notes, *self.tip_keys(peer), *keys)
+        self.query_one("#strip", Keyline).set_keys(*self.tab_keys(), *notes, *self.tip_keys(peer), *keys)
+        self.tell_mode()
         if (panel := self.panel()) is not None:
             groups = [g for g in panel.groups if isinstance(g, Group)]
             panel.set_about(peer.app if peer else "hill", self.line_commands(peer, groups))
@@ -463,6 +541,64 @@ class Panel(App):
             if apps != self.indexed_for:
                 self.indexed_for = apps
                 panel.set_index(self.search_index())
+
+    def tab_keys(self) -> list[Key]:
+        """The tabs, first on the line, while one pane shows at a time: the
+        one shown in the keys' style. Each is named as the app's hello says
+        (`tabs`), else the app's by its name, the Claude pane's `Claude`
+        (palace names its sessions' programs `Claude on <item>`, too long
+        for a phone's line) and the others by their program's name, cut to
+        TAB_NAME_LENGTH; with the mark an app set on it. After the app's tab
+        comes its overview's, when it sent one, which opens the panel on it."""
+        if self.layout is None:
+            return []
+        peer = self.panes_peer
+        names = peer.tabs if peer is not None else {}
+        keys = []
+        for place, name, shown in self.layout.tabs():
+            if place == "app":
+                default = peer.app if peer is not None and peer.app else "app"
+            else:
+                default = "Claude" if place == "claude" else (name or place)[:TAB_NAME_LENGTH]
+            label = names.get(place) or default
+            if mark := self.tab_marks.get(place):
+                label = f"{label} {mark}"
+            action = f"app.tab({place!r})"
+            keys.append(Key(label, "", action) if shown else Key("", label, action))
+            if place == "app" and (overview := self.overview_of(peer)) is not None:
+                keys.append(Key("", str(overview.get("title") or "Overview"), "app.tab('overview')"))
+        return keys
+
+    def overview_of(self, peer: Peer | None) -> dict | None:
+        """The overview the Overview tab opens: `peer`'s, else the first app's on the channel that sent one."""
+        if peer is not None and peer.overview is not None:
+            return peer.overview
+        return next((p.overview for p in self.hub.stack if p.overview is not None), None)
+
+    def action_tab(self, place: str) -> None:
+        """A tab was clicked, or an app asked for one (tab.select): it shows,
+        and takes the focus."""
+        if self.layout is None:
+            return
+        if place == "overview":
+            if self.layout.one is not None and self.overview_of(self.panes_peer) is not None:
+                self.record("tab", tab=place)
+                self.when_free(self.open_panel)
+            return
+        if self.layout.select_tab(place) is not None:
+            self.record("tab", tab=place)
+            self.show_keys()
+
+    def tell_mode(self) -> None:
+        """Tell the apps how the window shows its panes, when that changed
+        (layout.mode): side by side, or one at a time and which tab."""
+        if self.layout is None:
+            return
+        mode = self.layout.mode()
+        if mode != self.mode_told:
+            self.mode_told = mode
+            for peer in self.hub.stack:
+                self.hub.reply(peer, "layout.mode", **mode)
 
     def tick(self) -> None:
         """Show the time, and again on the next minute, while the strip is
@@ -505,7 +641,13 @@ class Panel(App):
         self.set_timer(10, forget)
 
     def hello(self, peer: Peer) -> None:
-        self.record("hello", peer.app)
+        self.record("hello", peer.app, **version_words(peer.version))
+        if self.panes_app is not None and peer.app == self.panes_app and self.layout is not None:
+            self.panes_app = None  # back after a crash of the strip: the panes running are this app's
+            self.panes_peer = peer
+            peer.side = self.layout.panes()
+        if self.layout is not None:
+            self.hub.reply(peer, "layout.mode", **self.layout.mode())
         peer.tree, problems = check_tree(peer.tree, peer.commands)
         for problem in problems:
             self.note(f"{peer.app}'s key tree: {problem}")
@@ -519,7 +661,14 @@ class Panel(App):
                 register(peer.app, peer.profile)
             except (ProfileError, OSError) as e:
                 self.note(f"{peer.app}: {e}")
+        self.record_settings(peer.app)
         self.follow_theme()
+
+    def record_settings(self, app: str) -> None:
+        """The settings in force for `app`, or hill-ops's own (`hill`), as a
+        `settings` line (work/057), so a session's can be read back."""
+        groups, _ = app_groups(self.prefs, app, lambda: sorted(self.available_themes), lambda *_: None)
+        self.record("settings", app, values=settings_words([g for a, g in groups if a == app]))
 
     def bye(self, peer: Peer) -> None:
         self.record("bye", peer.app)
@@ -538,12 +687,21 @@ class Panel(App):
             self.layout.style(self.pane_colors(), self.current_theme.dark)
 
     def report(self, peer: Peer, method: str, params: dict) -> None:
-        """An app's error, for the log only: the app shows it itself; or its
-        own key or click, which a run of the same ends USED_SETTLE after."""
+        """An app's error, for the log only: the app shows it itself; a
+        setting it changed itself, logged `by: app` (work/057); or its own
+        key or click, which a run of the same ends USED_SETTLE after."""
         if method == "error":
             self.record("error", peer.app, what=str(params.get("what") or "")[:ERROR_LENGTH])
-        elif method == "used" and (words := used_words(params, [section[0] for section in peer.help])):
-            self.event_log.use(peer.app, **words)
+        elif method == "setting":
+            groups, _ = app_groups(self.prefs, peer.app, lambda: sorted(self.available_themes), lambda *_: None)
+            if (words := setting_words(params, [g for a, g in groups if a == peer.app])) is not None:
+                self.record("settings.changed", peer.app, **words, by="app")
+        elif method == "used":
+            sections = [section[0] for section in peer.help]
+            if (words := used_words(params, sections)) is not None:
+                self.event_log.use(peer.app, **words)
+            elif (refused := used_refused(params, sections)) is not None:
+                self.event_log.use(peer.app, event="used.dropped", **refused)
             if self.used_timer is not None:
                 self.used_timer.stop()
             self.used_timer = self.set_timer(USED_SETTLE, self.event_log.flush)
@@ -591,8 +749,19 @@ class Panel(App):
             self.open_over(peer, params)
         elif method == "overview":
             self.set_overview(peer, params)
-        elif method == "overview.select":
-            self.overview_select(peer, str(params.get("id") or ""))
+        elif method == "tab.select":
+            self.action_tab(str(params.get("tab") or ""))
+        elif method == "tab.mark":
+            self.mark_tab(str(params.get("tab") or ""), params.get("mark"))
+
+    def mark_tab(self, place: str, mark: Any) -> None:
+        """An app set a mark on a tab, such as its session's on the Claude
+        tab, or took it off (an empty or no mark)."""
+        if isinstance(mark, str) and mark.strip():
+            self.tab_marks[place] = mark.strip()[:TAB_MARK_LENGTH]
+        else:
+            self.tab_marks.pop(place, None)
+        self.show_keys()
 
     @property
     def busy(self) -> bool:
@@ -615,7 +784,7 @@ class Panel(App):
         self.keep_focus()
         self.resize_pane(rows)
         if focus:
-            self.tmux.run("select-pane", "-t", self.pane)
+            self.select(self.pane, "grow")
         if self.size.height == rows:
             self.show_now()  # already that tall: no resize will come
         else:
@@ -639,9 +808,9 @@ class Panel(App):
         self.resize_pane(self.zoom_rows() if self.panel() else STRIP_ROWS)
         self.keep_focus()
         if self.layout is not None and self.back_to not in self.layout.shown():
-            self.back_to = self.app_pane  # its pane has gone, such as a preview turned off
+            self.back_to = self.layout.home()  # its pane has gone, such as a preview turned off
         if self.back_to:
-            self.tmux.run("select-pane", "-t", self.back_to)
+            self.select(self.back_to, "back")
         if self.waiting:
             self.call_after_refresh(self.waiting.pop(0))
 
@@ -652,8 +821,25 @@ class Panel(App):
         (set-clipboard), and tmux's copy-command, such as xclip, for a
         terminal that ignores OSC 52 (hill-client's copy)."""
         if text := self.screen.get_selected_text():
-            self.copy_to_clipboard(text)
-            copy(text)
+            self.copy_text(text)
+
+    def copy_text(self, text: str) -> None:
+        """Put `text` in the clipboard: Textual writes it for the terminal
+        (OSC 52), and hill-client's copy runs tmux's copy-command."""
+        self.copy_to_clipboard(text)
+        copy(text)
+
+    def action_copy_talk(self) -> None:
+        """Alt-w in the panel: all that's been said, to the clipboard, with
+        what has scrolled off, which a selection can't reach; the panel
+        says so, once."""
+        if not isinstance(self.screen, PanelScreen) or not self.talk.said:
+            return
+        self.copy_text(self.talk.text())
+        self.record("claude.copy")
+        if self.talk.said[-1].text != COPIED:
+            self.talk.said.append(Said("hill", COPIED))
+        self.show_talk()
 
     def on_app_blur(self) -> None:
         # A click back in the app closes what the strip shows, but the
@@ -678,9 +864,33 @@ class Panel(App):
         into palace's panes (hill-client's Hover). Not into the strip's
         line, and what opens over the panel has the focus already."""
         panel = self.screen if isinstance(self.screen, PanelScreen) else None
-        if self.hover.moved(event.screen_offset, panel, self.app_focus) and self.pane:
-            self.tmux.run("select-pane", "-t", self.pane)
+        if self.hover.moved(event.screen_offset, panel, self.app_focus) and self.pane and self.take_for_move():
             self.app_focus = True  # tmux says so too, a moment later
+
+    async def on_event(self, event: events.Event) -> None:
+        # A move read from the terminal: what on_mouse_move gets is a copy,
+        # stamped as it's handled, maybe late, while the strip is busy
+        # arranging panes (hill work/125).
+        if isinstance(event, events.MouseMove) and not event.is_forwarded:
+            self.mouse_made = event.time
+        await super().on_event(event)
+
+    def take_for_move(self) -> bool:
+        """Give the focus to the strip's pane for the mouse move into the
+        panel, as hill-client's take_focus() does: only if no move made
+        later took it (@hill-mouse-at), and stamped with the move's own
+        time. Whether the strip's pane has the focus now; traced as a
+        `focus.select` with the move's age and what came of it."""
+        made = int(1000 * (self.mouse_made if self.mouse_made is not None else time.monotonic()))
+        last = "#{?@hill-mouse-at,#{@hill-mouse-at},0}"
+        active = self.tmux.run(
+            "if", "-F", f"#{{e|<:{last},{made}}}", f"select-pane -t {self.pane} ; set -g @hill-mouse-at {made}",
+            ";", "display", "-p", "-t", ":", "#{pane_id}",
+        )
+        taken = active == self.pane
+        self.trace("focus.select", pane=self.pane, name=self.pane_names().get(self.pane), why="mouse",
+                   age=int(1000 * time.monotonic()) - made, result="granted" if taken else "beaten")
+        return taken
 
     def keep_focus(self) -> None:
         """Tell the programs that take the focus as the mouse moves over
@@ -708,7 +918,8 @@ class Panel(App):
 
     def zoom_rows(self) -> int:
         """The height for the panel and help: their share of the window (Hill
-        → Panel height), at least 9 rows, and leaving the app a few."""
+        → Panel height), at least 9 rows, and leaving the app a few; while
+        one pane shows at a time, the lower half, the app keeping the top."""
         try:
             window = int(self.tmux.run("display", "-p", "#{window_height}"))
         except ValueError:
@@ -718,6 +929,8 @@ class Panel(App):
         except StoreError:
             share = None
         rows = max(9, round(window * PANEL_FRACTIONS.get(share, 1 / 3)))
+        if self.layout is not None and self.layout.one is not None:
+            rows = max(9, window // 2)  # one pane at a time: the lower half, the app above (Pierre, work/047)
         return max(STRIP_ROWS, min(rows, window - 4))
 
     # -- the window: the panes beside the app, and the focus --
@@ -731,8 +944,11 @@ class Panel(App):
         claude = self.pref(CLAUDE_WIDTH)
         self.layout.claude_shown = claude != "off"
         self.layout.claude_width = CLAUDE_WIDTH.default if claude == "off" else claude
+        one = self.pref(ONE_PANE)
+        self.layout.one_below = int(one) if str(one).isdigit() else None
         self.layout.arrange()
         self.split_panel()
+        self.show_keys()
 
     def claude_columns(self, width: int) -> int:
         """How wide Claude's side of a panel `width` wide is: under the Claude
@@ -774,6 +990,7 @@ class Panel(App):
         names = {"view": view.name if view else None, "claude": claude.name if claude else None}
         if names != self.layout.running():
             self.record("panes", peer.app, **names)
+        self.panes_peer = peer
         self.layout.set_side(view, claude)
         peer.side = self.layout.panes()
         self.show_keys()
@@ -801,6 +1018,7 @@ class Panel(App):
             return  # one runs already
         self.record("over", peer.app, name=side.name)
         peer.side.add(pane)
+        self.show_keys()
         self.run_worker(self.wait_over(peer, pane), exit_on_error=False)
 
     def pane_colors(self) -> tuple[str, str] | None:
@@ -823,8 +1041,9 @@ class Panel(App):
         if self.layout is not None and self.layout.over and self.layout.over[1] == pane:
             self.layout.close_over()
         peer.side.discard(pane)
-        if focused and self.app_pane:
-            self.tmux.run("select-pane", "-t", self.app_pane)
+        if focused and self.layout is not None:
+            self.select(self.layout.home(), "over.done")
+        self.show_keys()
         code = int(status) if status.lstrip("-").isdigit() else None
         self.record("over.done", peer.app, status=code)
         self.hub.reply(peer, "over.done", status=code)
@@ -833,12 +1052,15 @@ class Panel(App):
         """Follow hill-ops's window: which pane has the focus, and each change
         of its layout."""
         self.window = self.tmux.run("display", "-p", "-t", SESSION, "#{window_id}")
-        self.focus_changed(self.tmux.run("display", "-p", "-t", SESSION, "#{pane_id}"))
+        first = self.tmux.run("display", "-p", "-t", SESSION, "#{pane_id}")
+        self.focus_seen = (first, self.pane_names().get(first))
+        self.focus_changed(first)
         size = self.tmux.run("display", "-p", "-t", SESSION, "#{window_width} #{window_height}").split()
         if len(size) == 2 and all(n.isdigit() for n in size):
             self.window_seen = self.size_logged = self.size_tipped = (int(size[0]), int(size[1]))
         async for name, args in self.tmux.notifications():
             if name == "%window-pane-changed" and args[:1] == [self.window] and len(args) > 1:
+                self.trace_focus(args[1])
                 self.focus_changed(args[1])
             elif name == "%layout-change" and args[:1] == [self.window] and len(args) > 1:
                 # tmux reports a resize that changes nothing too, such as
@@ -846,8 +1068,23 @@ class Panel(App):
                 if args[1:] != self.layout_seen:
                     self.layout_seen = args[1:]
                     self.layout_changed(args[1])
+            elif name == "%subscription-changed" and args[:1] == ["hill-away"]:
+                self.away_changed(args[-1] if ":" in args[:-1] else "")
             elif name == "%exit":
                 break
+
+    def away_changed(self, value: str) -> None:
+        """tmux says the terminal's window lost the focus (`1`) or got it
+        back (`0`): `away`, then `back` with how long, in seconds, each with
+        `ms` as the trace has it (work/057). A move between panes isn't one."""
+        ms = int(1000 * time.monotonic())
+        if value == "1" and self.away_since is None:
+            self.away_since = ms
+            self.event_log.record("away", None, ms=ms)  # the window's, no app's
+        elif value == "0" and self.away_since is not None:
+            seconds = round((ms - self.away_since) / 1000)
+            self.away_since = None
+            self.event_log.record("back", None, ms=ms, seconds=seconds)
 
     def focus_changed(self, pane: str) -> None:
         """Another pane has the focus: the strip shows its app's keys. The
@@ -868,6 +1105,8 @@ class Panel(App):
             known, self.window_seen = self.window_seen, size
             if known is not None:
                 self.window_resized()
+            if self.layout is not None and self.layout.narrow() != (self.layout.one is not None):
+                self.apply_layout()  # across Layout → One pane below: one pane at a time, or side by side
         self.split_panel()
         if self.settle_timer is not None:
             self.settle_timer.stop()
@@ -979,10 +1218,14 @@ class Panel(App):
     def open_at_start(self) -> None:
         """At the app's hello, or once it has had time to say it: the panel,
         open on the overview, or the first group, the app keeping the focus
-        (Hill → Open at start). Once only."""
+        (Hill → Open at start). Once only. Not one pane at a time, where it
+        would cover the tabs and nearly all of a phone's rows; the Overview's
+        tab opens it (decided 2026-11-15, work/047)."""
         if self.started:
             return
         self.started = True
+        if self.layout is not None and self.layout.one is not None:
+            return
         if self.pref(OPEN_AT_START) and self.panel() is None:
             self.when_free(lambda: self.open_panel(at_start=True))
 
@@ -996,18 +1239,7 @@ class Panel(App):
         open, it gets the focus: on the line, or on the settings, on
         `group`. `at_start` opens it as hill-ops starts, the app keeping the
         focus."""
-        if (panel := self.panel()) is not None:
-            if at_start:
-                return
-            self.tmux.run("select-pane", "-t", self.pane)
-            if command is not None:
-                line = panel.query_one("#input", Input)
-                line.value = f":{command}"
-                line.cursor_position = len(line.value)
-            if ask_first or command is not None:
-                panel.focus_line()
-            else:
-                panel.focus_settings(group)
+        if (panel := self.panel()) is not None and at_start:
             return
         if command is not None:
             self.record("command.open")
@@ -1017,6 +1249,17 @@ class Panel(App):
             self.record("claude.open", about=None, group=group)
         else:
             self.record("settings.open", group=group)
+        if panel is not None:  # recorded too, since it opens at start (work/057)
+            self.select(self.pane, "panel")
+            if command is not None:
+                line = panel.query_one("#input", Input)
+                line.value = f":{command}"
+                line.cursor_position = len(line.value)
+            if ask_first or command is not None:
+                panel.focus_line()
+            else:
+                panel.focus_settings(group)
+            return
         self.tip_on_line, self.line_note = False, None  # it's in the panel
         self.show_tip()
 
@@ -1068,26 +1311,39 @@ class Panel(App):
             at = sum(isinstance(g, Listing) and g.id.endswith(":overview") for g in panel.groups)
             panel.add_group(listing, at, show=self.untouched)
 
-    def overview_select(self, peer: Peer, id: str) -> None:
-        """The app selected the item of a line of its overview: the panel
-        opens on that line, and, open, puts its cursor there, unless the
-        overview has no such line. The app doesn't hear of it back."""
-        peer.overview_selected = id
-        if (panel := self.panel()) is not None:
-            panel.select_entry(f"{peer.app}:overview", id)
+    def live_peer(self, peer: Peer) -> Peer | None:
+        """The connection of `peer`'s app now: itself while it's on the
+        channel, else the last of its app to say hello since, as after the
+        app restarted with the panel open; None if the app has gone. The
+        panel's overview tab is the app's, not one connection's (work/051)."""
+        if peer in self.hub.stack:
+            return peer
+        return next((p for p in reversed(self.hub.stack) if p.app == peer.app), None)
 
     def overview_picked(self, peer: Peer, entry: Entry) -> None:
-        """A line of an app's overview was picked: the app hears its id,
-        the log only that one was."""
+        """A line of an app's overview was picked: the app hears its id, at
+        its live connection, the log only that one was."""
         self.record("overview.pick", peer.app)
-        self.hub.reply(peer, "overview.pick", id=entry.id)
+        if (live := self.live_peer(peer)) is None:
+            self.note(f"{peer.app} has gone: the pick goes nowhere")
+            return
+        self.hub.reply(live, "overview.pick", id=entry.id)
 
     def overview_moved(self, peer: Peer, entry: Entry) -> None:
-        """The cursor moved to a line of an app's overview: the app hears its
-        id, to select it too; the log doesn't, a move being no choice."""
-        peer.overview_selected = entry.id
-        if entry.id:
-            self.hub.reply(peer, "overview.cursor", id=entry.id)
+        """The cursor moved to a line of an app's overview: the panel opens
+        there next time. The app doesn't hear of it, nor the log: only a
+        pick selects in the app (work/142), and a move is no choice; its
+        next command carries the line (send_command)."""
+        if (live := self.live_peer(peer)) is not None:
+            live.overview_selected = entry.id
+
+    def send_command(self, peer: Peer, line: str) -> None:
+        """Send the app a command, with the id of its overview's line the
+        cursor was last moved to, if it was and the line is still there: the
+        app may ask when that isn't its own selection (hill work/164)."""
+        shown = {entry.id for entry in overview_entries(peer.overview or {}) if not entry.separator}
+        overview = {"overview": peer.overview_selected} if peer.overview_selected in shown else {}
+        self.hub.reply(peer, "command", line=line, **overview)
 
     def open_help(self, peer: Peer | None, section: str | None = None, closed: Callable[[Any], None] | None = None) -> None:
         """The app's help, open on `section`; `closed` hears when it closes,
@@ -1112,7 +1368,7 @@ class Panel(App):
         def picked(line: str | None) -> None:
             if line is not None:
                 self.record("tree", peer.app, **command_words(line, peer.commands))
-                self.hub.reply(peer, "command", line=line)
+                self.send_command(peer, line)
             self.shrink()
 
         rows = min(self.zoom_rows(), TREE_ROWS)
@@ -1145,16 +1401,18 @@ class Panel(App):
         """Where Claude can file work items: hill-ops's own work folder, each
         known app's whose profile names one, and each repo in ~/projects
         with a work folder. One of those under its app's name is filed in
-        through new-item too."""
+        through new-item too. A folder of ~/projects with a work folder and
+        no repo comes last, not a project yet, for Claude to offer making."""
         profiles, _ = known()
         found = [Project(p.app, p.work) for p in profiles if p.work is not None and p.work.is_dir()]
-        desk = {p.folder.resolve(): p for p in desk_projects()}
+        everything = desk_projects()
+        desk = {p.folder.resolve(): p for p in everything if p.made}
         own = hill_project()
         named = [
             replace(p, repo=d.repo) if (d := desk.get(p.folder.expanduser().resolve())) else p
             for p in [*([own] if own is not None else []), *found]
         ]
-        return _one_per_folder([*named, *desk.values()])
+        return _one_per_folder([*named, *everything])
 
     def take_found(self, found: Found) -> None:
         """A match on the panel's line, taken: a setting shows selected in
@@ -1226,7 +1484,7 @@ class Panel(App):
         if peer is None:
             return
         self.record("command", peer.app, **command_words(line, peer.commands))
-        self.hub.reply(peer, "command", line=line)
+        self.send_command(peer, line)
         panel = self.panel()
         if panel is not None and self.command_only and not offered:
             if self.screen is panel:
@@ -1258,7 +1516,7 @@ class Panel(App):
         self.record("settings.changed", "hill", group=group.id, key=list(setting.key), value=value)
         if setting.key == ("panel_height",) and isinstance(self.screen, PanelScreen):
             self.resize_pane(self.zoom_rows())
-        elif setting.key in (APP_WIDTH.key, CLAUDE_WIDTH.key):
+        elif setting.key in (APP_WIDTH.key, CLAUDE_WIDTH.key, ONE_PANE.key):
             self.apply_layout()
         elif setting.key == PANEL_CLAUDE.key:
             self.split_panel()
@@ -1266,6 +1524,8 @@ class Panel(App):
             agent, self.agent = self.agent, None  # the next tip or question starts Claude with the new model
             self.run_worker(agent.stop())
         elif setting.key in (TIPS.key, EVENT_LOG.key):
+            if setting.key == EVENT_LOG.key and self.layout is not None:
+                self.name_log()
             self.show_tip()
         elif setting.key == CLOCK.key:
             self.show_clock()
@@ -1342,6 +1602,10 @@ class Panel(App):
             self.talk.said.append(Said("hill", f"Not filed yet: Ret files {draft.project.name}'s {draft.title}; :close again leaves it"))
             self.show_talk()
             return
+        if last is not None and (making := last.project) is not None:
+            self.talk.said.append(Said("hill", f"Not made yet: Ret makes {making.name} a project; :close again leaves it"))
+            self.show_talk()
+            return
         said = Said("claude", "", waiting=True)
         self.talk.said.append(said)
         self.show_talk()
@@ -1384,18 +1648,31 @@ class Panel(App):
             self.record("problem", text=problem)
             said.who, said.text, said.waiting = "hill", problem, False
         else:
+            self.keep_reply(peer, "question" if question is not None else "closing", question, reply)
             answer = parse_answer(
                 reply, groups, [title for title, _ in help_sections(peer)], peer.commands if peer else None, projects,
             )
-            if question is None and answer.work is None:
+            if answer.dropped is not None:
+                self.record("offer.dropped", kind=answer.dropped[0])
+            elif question is None and answer.work is None and answer.project is None:
                 self.end_talk()
                 return
             said.text, said.answer, said.waiting = answer.text or "No answer from Claude just now", answer, False
             if said in self.talk.said:
                 self.talk.last = answer
+                if answer.dropped is not None:
+                    self.talk.said.append(Said("hill", f"Claude offered something Ret can't take: {answer.dropped[1]}"))
         if self.panel() is None:
             self.say_on_line("Claude has answered" if said.who == "claude" else said.text, seconds=TIP_SHOWN)
         self.show_talk()
+
+    def keep_reply(self, peer: Peer | None, kind: str, question: str | None, reply: str) -> None:
+        """Keep Claude's raw reply for audit, apart from the event log (see
+        keep_reply); a file that can't be written is a problem, not a crash."""
+        try:
+            keep_reply(replies_path(), peer.app if peer else None, kind, question, reply)
+        except OSError as e:
+            self.record("problem", text=f"Claude's reply wasn't kept: {e}")
 
     def show_talk(self) -> None:
         """Show your question and its answer as they are now, if the panel
@@ -1403,20 +1680,23 @@ class Panel(App):
         if isinstance(self.screen, PanelScreen):
             self.screen.show_talk()
 
-    def take_offer(self, answer: Answer | None) -> None:
+    def take_offer(self, answer: Answer | None, by: str = "key") -> None:
         """Take what Claude offers with a tip or an answer, once: Ret on an
         empty line, or a click on the tip's offer. A setting changes as in
         the settings, and the panel shows it; a command goes to the app, as
         one typed after ":"; a section of the help opens over the panel, and
         Esc goes back to it. A setting to show opens selected in the panel,
         unchanged; a work item is filed, and the panel says where; one just
-        filed is handed over to its session."""
+        filed is handed over to its session; a project is made, and the
+        item Claude drafted for it is offered next. `by` goes in the log:
+        Ret ("key"), a click on its hint ("keys") or on the tip's offer
+        ("tip")."""
         if answer is None or answer.offer is None:
             return
-        self.record("claude.take")
+        self.record("claude.take", by=by)
         changing, section, command, showing, draft = answer.setting, answer.help, answer.command, answer.show, answer.work
-        handover = answer.handover
-        answer.setting = answer.help = answer.command = answer.show = answer.work = answer.handover = None
+        handover, making = answer.handover, answer.project
+        answer.setting = answer.help = answer.command = answer.show = answer.work = answer.handover = answer.project = None
         if self.talk.last is answer:
             self.talk.last = None
         if handover is not None:
@@ -1428,6 +1708,12 @@ class Panel(App):
             self.show_talk()
             self.show_tip()
             self.run_worker(self.file_draft(draft, said), exit_on_error=False)
+        elif making is not None:
+            said = Said("hill", f"Making {making.name} a project of ~/projects", waiting=True)
+            self.talk.said.append(said)
+            self.show_talk()
+            self.show_tip()
+            self.run_worker(self.make(making, said), exit_on_error=False)
         elif showing is not None:
             group, setting = showing
             if (panel := self.panel()) is not None:
@@ -1473,6 +1759,34 @@ class Panel(App):
                     self.hand_over(peer, name, filed.path)
                 elif said in self.talk.said:  # else Ret on an empty line hands it over next
                     said.answer = self.talk.last = Answer(said.text, handover=(name, filed.path))
+        said.waiting = False
+        if said not in self.talk.said:  # the conversation ended meanwhile: said after it
+            self.talk.said.append(said)
+        if self.panel() is None:  # closed meanwhile: the line says it
+            self.say_on_line(said.text, seconds=TIP_SHOWN)
+        self.show_talk()
+
+    async def make(self, making: Making, said: Said) -> None:
+        """Make the project Claude offered with new-project, off the event
+        loop, since it pushes; then say what became of it, as new-project
+        said it, and offer the item Claude drafted for it, filed with Ret:
+        said after the conversation's end if it ended meanwhile, with the
+        item not filed, and on the strip's line if the panel closed."""
+        try:
+            made = await asyncio.to_thread(make_project, making.name, making.what, making.where)
+        except OSError as e:
+            said.text = f"Not made: {e}"
+            self.record("problem", text=said.text)
+        else:
+            self.record("project.made", project=making.name)
+            said.text = f"Made {making.name} a project of ~/projects: {made.folder}, {made.note}"
+            project = next((p for p in desk_projects() if p.made and p.name == making.name), None)
+            if making.work is not None and project is None:
+                said.text += f"; it isn't listed as one, so {making.work.title} isn't offered"
+            elif making.work is not None and said in self.talk.said:
+                said.answer = self.talk.last = Answer(said.text, work=replace(making.work, project=project))
+            elif making.work is not None:  # :close while it was made: the item goes, and says so
+                said.text += f"; {making.work.title} isn't filed: the conversation ended"
         said.waiting = False
         if said not in self.talk.said:  # the conversation ended meanwhile: said after it
             self.talk.said.append(said)
@@ -1600,6 +1914,7 @@ class Panel(App):
                 else:
                     self.record("problem", text=said)
                 return
+            self.keep_reply(peer, "tip", None, reply)
             tip = parse_tip(reply, groups, [title for title, _ in help_sections(peer)], peer.commands if peer else None)
             if tip is None:
                 if not unasked:  # an unasked one can come again when the panel opens

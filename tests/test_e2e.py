@@ -1,22 +1,19 @@
 """hill-ops for real: the outer hill-ops runs in a pseudo-terminal, with its own tmux
 server, and the test drives it through tmux and reads the panes back."""
 
-import fcntl
 import json
 import os
-import pty
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
-import termios
-import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from bed import Terminal, until
+from hill_ops.events import SNAPSHOTS, TRACE
 from hill_ops.host import tmux_socket
 
 pytestmark = pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
@@ -35,51 +32,6 @@ file = "${DEMO_HOME}/settings.json"
   choices = [false, true]
   default = true
 """
-
-
-class Terminal:
-    """A command in a pseudo-terminal of a given size, its output drained."""
-
-    def __init__(self, argv, env, cols, rows):
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            os.execvpe(argv[0], argv, env)
-        self.resize(cols, rows)
-        self.output = bytearray()
-        threading.Thread(target=self._drain, daemon=True).start()
-
-    def resize(self, cols, rows):
-        fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
-
-    def _drain(self):
-        while True:
-            try:
-                data = os.read(self.fd, 65536)
-            except OSError:
-                return
-            if not data:
-                return
-            self.output.extend(data)
-
-    def wait(self, timeout=15):
-        end = time.time() + timeout
-        while time.time() < end:
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-            if pid:
-                time.sleep(0.2)  # the last output
-                return os.waitstatus_to_exitcode(status)
-            time.sleep(0.05)
-        os.kill(self.pid, 9)
-        raise AssertionError("hill-ops didn't exit")
-
-
-def until(check, what, timeout=15):
-    end = time.time() + timeout
-    while time.time() < end:
-        if result := check():
-            return result
-        time.sleep(0.1)
-    raise AssertionError(f"timed out waiting for {what}")
 
 
 @pytest.fixture
@@ -171,9 +123,17 @@ def test_an_app_runs_above_the_strip_with_settings_commands_and_questions(sessio
     # The session's event log: what happened, without what was typed.
     (log,) = (state_home / "events").glob("*.jsonl")
     events = [json.loads(line) for line in log.read_text().splitlines()]
+    # The trace of the focus (hill work/125): the strip took it to grow, and
+    # real tmux reported the move, from the app, in control mode.
+    trace = [e for e in events if e["event"] in TRACE]
+    assert any(e["event"] == "focus.select" and e["name"] == "the strip" for e in trace)
+    assert any(e["event"] == "focus" and e["name"] == "the strip" and e["left_shown"] for e in trace)
     # The strip may be stopped before it hears the app leave, and Claude's
     # failing to start for the panel's tip comes when it comes.
-    assert [e["event"] for e in events if e["event"] not in ("bye", "problem")] == [
+    # The settings in force, hill-ops's as the strip starts and the app's at its hello (work/057).
+    hellos = [e["app"] for e in events if e["event"] == "hello"]
+    assert [e["app"] for e in events if e["event"] in SNAPSHOTS] == ["hill", *hellos] and hellos
+    assert [e["event"] for e in events if e["event"] not in ("bye", "problem", *TRACE, *SNAPSHOTS)] == [
         "start", "hello", "settings.open", "settings.changed", "close", "resize",
         "command.open", "command", "close", "ask", "answer", "close", "error", "end",
     ]
@@ -290,3 +250,62 @@ def test_dragging_a_border_sets_the_width_snapped_to_its_steps(session, state_ho
     (log,) = (state_home / "events").glob("*.jsonl")
     changed = [json.loads(line) for line in log.read_text().splitlines() if '"settings.changed"' in line]
     assert [(e["group"], e["key"], e["value"], e["by"]) for e in changed] == [("layout", ["layout", "app"], "35%", "drag")]
+
+
+def test_a_narrow_window_shows_one_pane_at_a_time_and_a_tap_on_a_tab_switches_it(session, state_home):
+    # work/047: real hill-ops at 60x30, as in Termux on a phone; the tap goes
+    # through tmux's own mouse handling, as a finger's does.
+    env, tmux, run_dir = session
+    fake = str(Path(__file__).with_name("fake_app.py"))
+    terminal = Terminal([sys.executable, "-m", "hill_ops", "--", sys.executable, fake], env, 60, 30)
+
+    def panes(count=None):
+        rows = tmux("list-panes", "-t", "hill", "-F", "#{pane_id} #{pane_left} #{pane_top} #{pane_width} #{pane_height} #{pane_active}")
+        found = {pane: tuple(map(int, rest)) for pane, *rest in (line.split() for line in rows.splitlines())}
+        return found if count is None or len(found) == count else None
+
+    def line():
+        return tmux("capture-pane", "-p", "-t", strip).splitlines()[-1]
+
+    app, strip = until(lambda: panes(2), "two panes")
+    until(lambda: "quit" in line(), "the app's keys on the strip")
+    tmux("send-keys", "-t", app, "panes", "Enter")
+    until(lambda: "preview" in line() and "Claude" in line(), "the tabs on the strip's line")
+    assert set(panes(2)) == {app, strip} and panes()[strip][:4] == (0, 29, 60, 1)
+    view, claude = sorted(set(tmux("list-panes", "-a", "-F", "#{pane_id}").split()) - {app, strip}, key=lambda p: int(p[1:]))
+
+    # A tap on Claude's tab, as the terminal sends it to tmux (SGR mouse,
+    # 1-based): the strip's line is the window's last row.
+    x = line().index("Claude") + 2
+    os.write(terminal.fd, f"\x1b[<0;{x};30M\x1b[<0;{x};30m".encode())
+    until(lambda: set(panes(2) or ()) == {claude, strip} and panes()[claude][4] == 1, "the Claude pane shown, with the focus")
+    assert panes()[claude][:4] == (0, 0, 60, 28)
+
+    terminal.resize(120, 30)  # wider than Layout → One pane below: side by side again
+    until(lambda: set(panes(4) or ()) == {app, view, claude, strip}, "the three columns")
+    until(lambda: panes()[app][2] == 30 and panes()[claude][2] == 36, "at their widths")
+
+    tmux("send-keys", "-t", app, "quit", "Enter")
+    assert terminal.wait() == 3
+    (log,) = (state_home / "events").glob("*.jsonl")
+    assert "tab" in [json.loads(line)["event"] for line in log.read_text().splitlines()]
+
+
+def test_a_start_two_rows_tall_gets_its_strip_and_keeps_it_as_the_terminal_grows(session, state_home):
+    # Termux on the phone opened hill-ops at 129x2, then grew to its full size (work/049).
+    env, tmux, run_dir = session
+    fake = str(Path(__file__).with_name("fake_app.py"))
+    terminal = Terminal([sys.executable, "-m", "hill_ops", "--", sys.executable, fake], env, 129, 2)
+
+    def panes():
+        rows = [line.split() for line in tmux("list-panes", "-t", "hill", "-F", "#{pane_id} #{pane_height} #{pane_width}").splitlines()]
+        return rows if len(rows) == 2 else None
+
+    (app, _, _), (strip, _, _) = until(panes, "two panes at 129x2")
+    assert tmux("show", "-gv", "@hill-strip").strip() == strip
+    time.sleep(1)  # the app and the strip in two rows, for a while
+    terminal.resize(61, 51)
+    until(lambda: panes() == [[app, "49", "61"], [strip, "1", "61"]], "the app above a one-row strip at 61x51")
+    until(lambda: "quit" in tmux("capture-pane", "-p", "-t", strip), "the strip alive, with the app's keys")
+    tmux("send-keys", "-t", app, "quit", "Enter")
+    assert terminal.wait() == 3  # the fake app quits with 3

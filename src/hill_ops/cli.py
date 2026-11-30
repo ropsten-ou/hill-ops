@@ -20,6 +20,10 @@ usage: hill-ops [--] COMMAND [ARGS...]   run COMMAND above hill-ops's strip, in
                                          APP)
        hill-ops connect                  the channel over stdin and stdout,
                                          for apps that can't open a socket
+       hill-ops running APP REPO COMMIT  whether the running hill-ops (APP
+                                         hill-ops) or APP in it holds COMMIT
+                                         of REPO, from its event log: exit 0
+                                         held, 2 not yet, 3 can't read
 """
 
 
@@ -48,6 +52,13 @@ def main() -> None:
         from .connect import main as bridge
 
         sys.exit(bridge())
+    elif command == "running":
+        if len(rest) != 3:
+            print("usage: hill-ops running APP REPO COMMIT", file=sys.stderr)
+            sys.exit(3)  # as ./fix-live's: 2 would read as not yet
+        from .running import main as held
+
+        sys.exit(held(rest))
     elif command == "_run":
         from .runner import main as run_app
 
@@ -63,11 +74,13 @@ def main() -> None:
     elif command == "_strip":
         from hill_client import SOCKET
 
+        from . import panel, strip
         from .events import EventLog
-        from .panel import Panel
 
-        log = os.environ.get("HILL_EVENTS")
-        Panel(Path(os.environ[SOCKET]), os.environ.get("HILL_APP_PANE"), event_log=EventLog(Path(log) if log else None)).run()
+        path = os.environ.get("HILL_EVENTS")
+        log = EventLog(Path(path) if path else None)
+        sys.exit(strip.run(lambda after: panel.Panel(Path(os.environ[SOCKET]), os.environ.get("HILL_APP_PANE"),
+                                                     event_log=log, after=after), log))
     else:
         choice = name = None
         if command in ("--resume", "--new"):

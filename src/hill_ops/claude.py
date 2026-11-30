@@ -2,7 +2,7 @@
 to your questions.
 
 Claude gets what the event log holds (see events.py), what the app said in
-hello, its README included, its overview and the settings, never the text on
+hello, its README and the docs it links included, its overview and the settings, never the text on
 screen; and
 the questions you ask it, which the log leaves out. It runs with no tools of
 its own and none of your Claude Code settings, hooks or CLAUDE.md. One
@@ -14,13 +14,16 @@ answer is a few lines, which the panel shows above the tip. Either may offer
 one setting to change, to one of that setting's own choices, one setting to
 show without changing it, one of the app's commands to run, or one section
 of the help to open; an answer may instead offer a work item to file, in a
-project hill-ops can file in (see work.py), for what doesn't exist yet.
+project hill-ops can file in (see work.py), for what doesn't exist yet, or,
+where ~/projects/new-project is there, a project of ~/projects to make, with
+the item to file in it once made.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
@@ -28,10 +31,11 @@ from typing import Any
 
 from settings_panel import Group, Setting, StoreError
 
-from .events import log_dir
+from .events import PRESENCE, SNAPSHOTS, TRACE, log_dir
+from .paths import state_home
 from .hub import Peer
 from .index import AppDocs
-from .work import Item, Project, clean_title, open_items
+from .work import MACHINE, PROJECT_NAME, Item, Project, can_make_projects, clean_title, open_items, projects_dir
 
 COMMAND = "claude-agent-acp"
 """Claude's agent, found on the PATH; $HILL_CLAUDE_AGENT names another."""
@@ -43,10 +47,21 @@ EVENTS = 400
 """At most this many events at a time, the latest."""
 TIP_LENGTH = 80
 """A longer tip is cut."""
-DOCS_LENGTH = 40_000
-"""How much of an app's README Claude reads, at most."""
+DOCS_LENGTH = 120_000
+"""How much of an app's README and the docs it links Claude reads, at most,
+all together."""
+OFFER_LINES = 12
+"""The JSON object an answer ends with spans at most this many lines."""
+AFTER_OFFER = 2
+"""At most this many lines of text may follow it, such as what Ret does."""
+REPLIES_KEPT = 50
+"""Claude's raw replies kept for audit, the latest (keep_reply)."""
 DOCS_SUFFIXES = (".md", ".markdown", ".txt")
-"""What a README can be: hill-ops reads text files only."""
+"""What a README, or a doc it links, can be: hill-ops reads text files only."""
+_CODE = re.compile(r"^(```|~~~).*?^\1[^\n]*$|`[^`\n]*`", re.MULTILINE | re.DOTALL)
+"""Code blocks and spans, where a link is shown, not made."""
+_LINK = re.compile(r"(?<!!)\[[^\]\n]*\]\(\s*<?([^)\s<>#]+)")
+"""A Markdown link's target, up to its #fragment; an image's is left out."""
 
 SYSTEM = """\
 You are Claude in hill-ops's strip, the line under a terminal app such as palace \
@@ -65,7 +80,7 @@ anything else comes to you. Your answer shows above the tip. An app may run pane
 view in the middle, such as palace's preview, and a Claude pane on the right, \
 with the strip under those two; hill-ops's Layout settings set their widths.
 
-hill-ops tells you the app's keys, commands and help, and its README when it has \
+hill-ops tells you the app's keys, commands and help, and its README, then the docs it links, when it has \
 one; the keys, commands and help of the other apps it knows, as they last \
 ran; the open work items of the projects you can file in (hill-ops, apps \
 whose profile names a work folder, and each project in ~/projects with a work \
@@ -156,6 +171,17 @@ put in the gist all it needs. Offer only commands the app \
 lists, with arguments as its help describes them, and never a setting's \
 value now.
 
+Where hill-ops says it can make projects, you can offer to make one: when \
+they want to file in a folder it lists as not a project yet, or in a project \
+of ~/projects that doesn't exist, end with {"project": {"name": "<its folder: \
+lowercase words joined by ->", "what": "<what it is, a line for the projects \
+table>", "where": "<both, unless they name one machine: then its name, one \
+lowercase word>", "work": {<the work item to file in it, as above, without \
+"project">}}}. Ret runs ~/projects/new-project, which makes it a repo, a \
+private GitHub repo and a row in the projects table, and pushes; hill-ops \
+then offers the item, which a second Ret files. Ask what the project is for \
+if you can't tell, and offer one only when they want to file in it.
+
 A message that starts with "Closing" says they're ending the conversation \
 (:close); your session ends with it. If something you discussed doesn't \
 exist yet, isn't an open item and wasn't filed (the log's work.filed events \
@@ -199,9 +225,14 @@ class Answer:
     """A setting to show in the panel, unchanged."""
     work: Draft | None = None
     """A work item to file."""
+    project: Making | None = None
+    """A project of ~/projects to make, then a work item to file in it."""
     handover: tuple[str, Path] | None = None
     """A work item just filed, to work on: its name ("demo 001") and file,
     for the app's `work` command."""
+    dropped: tuple[str, str] | None = None
+    """An offer Claude made that hill-ops can't take: its kind (the offer's
+    key, "unknown" or "unreadable") and why, in words."""
 
     @property
     def offer(self) -> str | None:
@@ -219,6 +250,9 @@ class Answer:
         if self.work is not None:
             then = " and work on it" if self.work.work_on else ""
             return f"file a {self.work.project.name} work item{then}: {self.work.title}"
+        if self.project is not None:
+            then = f", then file in it: {self.project.work.title}" if self.project.work else ""
+            return f"make {self.project.name} a project of ~/projects{then}"
         if self.handover is not None:
             return f"work on {self.handover[0]}: its session in Claude's pane"
         return None
@@ -236,6 +270,17 @@ class Draft:
     """What the conversation found, for the item's Notes."""
     work_on: bool = False
     """Hand it over once filed: the app's `work` command starts its session."""
+
+
+@dataclass(frozen=True)
+class Making:
+    """A project of ~/projects Claude offers to make with new-project: its
+    folder's name, what it is and where, and the item to file in it once made."""
+
+    name: str
+    what: str
+    where: str = "both"
+    work: Draft | None = None
 
 
 def read_sessions(current: Path | None) -> list[tuple[str, list[dict]]]:
@@ -270,22 +315,46 @@ def _read_log(path: Path) -> list[dict] | None:
             event = json.loads(line)
         except ValueError:
             continue
-        if isinstance(event, dict):
+        if isinstance(event, dict) and event.get("event") not in (*TRACE, *SNAPSHOTS, *PRESENCE):  # for sessions reading the log
             events.append(event)
     return events
 
 
 def read_docs(path: str | None) -> str | None:
-    """An app's README, as its hello names it: at most DOCS_LENGTH
-    characters of a text file, or None."""
+    """An app's README, as its hello names it, then each text file it links
+    in its own folder or below, once, in the order it links them: at most
+    DOCS_LENGTH characters in all, or None. Only the README's links are
+    followed, not those of the docs it links, and not links in code."""
     if not path or Path(path).suffix.lower() not in DOCS_SUFFIXES:
         return None
+    readme = Path(path).expanduser()
+    text = _read_text(readme, DOCS_LENGTH + 1)
+    if text is None:
+        return None
+    folder = readme.resolve().parent
+    seen = {readme.resolve()}
+    for target in _LINK.findall(_CODE.sub("", text)):
+        if len(text) > DOCS_LENGTH:
+            break
+        if ":" in target or target.startswith(("/", "~")) or Path(target).suffix.lower() not in DOCS_SUFFIXES:
+            continue
+        doc = (folder / target).resolve()
+        if doc in seen or not doc.is_relative_to(folder):
+            continue
+        seen.add(doc)
+        part = _read_text(doc, DOCS_LENGTH + 1 - len(text))
+        if part is not None:
+            text += f"\n\n(Linked from the README: {doc.relative_to(folder)})\n{part}"
+    return text if len(text) <= DOCS_LENGTH else text[:DOCS_LENGTH] + "\n(cut here)"
+
+
+def _read_text(path: Path, length: int) -> str | None:
+    """At most `length` characters of a file, or None if it can't be read."""
     try:
-        with open(Path(path).expanduser(), encoding="utf-8", errors="replace") as f:
-            text = f.read(DOCS_LENGTH + 1)
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(length)
     except OSError:
         return None
-    return text if len(text) <= DOCS_LENGTH else text[:DOCS_LENGTH] + "\n(cut here)"
 
 
 class Context:
@@ -350,14 +419,38 @@ class Context:
         return lines
 
     def _work(self, projects: list[Project]) -> list[str]:
-        lines = []
+        lines = self._making(projects)
         for project in projects:
+            if not project.made:
+                continue
             items = open_items(project)
             told = json.dumps([[i.number, i.status, i.title, i.goal] for i in items])
             if self.work.get(project.name) == told:
                 continue
             self.work[project.name] = told
             lines += _work_lines(project, items)
+        return lines
+
+    def _making(self, projects: list[Project]) -> list[str]:
+        """That hill-ops can make projects, once, and each folder that isn't
+        one yet, once until it is one."""
+        if not can_make_projects():
+            return []
+        lines = []
+        if self.work.get("") is None:
+            self.work[""] = "told"
+            lines.append(
+                "\nhill-ops can make a project of ~/projects with new-project: offer {\"project\": …} when they "
+                "want to file in a folder that isn't a project yet or in a project that doesn't exist."
+            )
+        for project in projects:
+            if project.made or self.work.get(project.name) == "unmade":
+                continue
+            self.work[project.name] = "unmade"
+            lines.append(
+                f"- {project.name}, a folder of ~/projects with a work folder, isn't a project yet (no repo): "
+                "nothing can be filed in it until it is one."
+            )
         return lines
 
     def _overview(self, peer: Peer | None) -> list[str]:
@@ -415,7 +508,7 @@ def _hello(peer: Peer) -> list[str]:
         lines.append(f"Its help, {title}:")
         lines += [f"- {e[0]}: {e[1]}" for e in entries if isinstance(e, list) and len(e) >= 2]
     if docs := read_docs(peer.docs):
-        lines += ["Its README, up to (end of the README):", docs.rstrip(), "(end of the README)"]
+        lines += ["Its README, then the docs it links, up to (end of the README):", docs.rstrip(), "(end of the README)"]
     return lines
 
 
@@ -517,7 +610,7 @@ def parse_tip(text: str, groups: list[Group], sections: list[str], commands: lis
     tip = " ".join(answer["tip"].split())
     if len(tip) > TIP_LENGTH:
         tip = tip[:TIP_LENGTH - 1].rstrip() + "…"
-    return Answer(tip, *_offer(answer, groups, sections, commands, []))
+    return Answer(tip, *_offer(answer, groups, sections, commands, [], making=False))
 
 
 def parse_answer(
@@ -525,10 +618,16 @@ def parse_answer(
 ) -> Answer:
     """Claude's answer to a question, and what it offers, from the JSON
     object it may end with: a setting, a command, a section of the help or a
-    setting to show, kept as parse_tip keeps them, or a work item to file in
-    one of `projects`."""
-    body, offer = _split(text)
-    answer = Answer(body, *_offer(offer or {}, groups, sections, commands, projects or []))
+    setting to show, kept as parse_tip keeps them, a work item to file in
+    one of `projects`, or a project to make (never one of them already). An
+    offer it can't take is `dropped`, with why."""
+    body, offer, unreadable = _split(text)
+    projects = projects or []
+    answer = Answer(body, *_offer(offer or {}, groups, sections, commands, projects))
+    if answer.offer is None and offer is not None:
+        answer.dropped = _dropped(offer, sections, commands or [], projects)
+    elif answer.offer is None and unreadable:
+        answer.dropped = ("unreadable", "its JSON doesn't parse")
     if not answer.text and answer.offer:
         answer.text = answer.offer[:1].upper() + answer.offer[1:] + "?"
     return answer
@@ -544,43 +643,115 @@ def shown(text: str) -> str:
     return text.strip()
 
 
-def _split(text: str) -> tuple[str, dict | None]:
-    """An answer's text, and the JSON object it ends with, if any: on a line
-    of its own or over its last few, in a code fence or not."""
+def _split(text: str) -> tuple[str, dict | None, bool]:
+    """An answer's text, the JSON object it ends with, if any, and whether a
+    line that starts one ({") near the end doesn't parse. The object is on a
+    line of its own or over at most OFFER_LINES, in a code fence or not, and
+    at most AFTER_OFFER lines of text without braces may follow it ("Ret
+    files it in demo."), which stay in the text. Anything else, such as an
+    example with more said after it, is text."""
     lines = text.rstrip().split("\n")
-    end = len(lines)
-    while end and lines[end - 1].strip().startswith("```"):
-        end -= 1
-    for start in range(end - 1, max(end - 13, -1), -1):
-        if not lines[start].lstrip().startswith("{"):
+    unreadable = False
+    for start in range(len(lines) - 1, max(len(lines) - OFFER_LINES - AFTER_OFFER - 6, -1), -1):
+        line = lines[start].lstrip()
+        if not line.startswith("{"):
             continue
+        rest = "\n".join(lines[start:]).lstrip()
         try:
-            found = json.loads("\n".join(lines[start:end]))
+            found, end = json.JSONDecoder().raw_decode(rest)
         except ValueError:
+            unreadable = unreadable or line.startswith('{"')
             continue
-        if not isinstance(found, dict):
-            break
+        after = [a.strip() for a in rest[end:].split("\n")]
+        after = [a for a in after[1:] if not a.startswith("```")] if not after[0] else None
+        said = [a for a in after or [] if a]
+        if (
+            not isinstance(found, dict) or after is None or len(said) > AFTER_OFFER
+            or any("{" in a or "}" in a for a in said) or rest[:end].count("\n") >= OFFER_LINES
+        ):
+            continue
         while start and lines[start - 1].strip().startswith("```"):
             start -= 1
-        return "\n".join(lines[:start]).strip(), found
-    return text.strip(), None
+        body = "\n".join(lines[:start]).strip()
+        return "\n".join(p for p in (body, "\n".join(said)) if p), found, False
+    return text.strip(), None, unreadable
 
 
 def _offer(
     found: dict, groups: list[Group], sections: list[str], commands: list | None, projects: list[Project],
+    making: bool = True,
 ) -> tuple[Any, ...]:
     """The one offer in what Claude answered, as (setting, help, command,
-    show, work): a setting first, then a command, a section of the help, a
-    setting to show, and a work item."""
+    show, work, project): a setting first, then a command, a section of the
+    help, a setting to show, a work item, and, if `making`, a project to make."""
     if (setting := _setting(found.get("setting"), groups)) is not None:
-        return setting, None, None, None, None
+        return setting, None, None, None, None, None
     if (line := _command(found.get("command"), commands or [])) is not None:
-        return None, None, line, None, None
+        return None, None, line, None, None, None
     if (section := _section(found.get("help"), sections)) is not None:
-        return None, section, None, None, None
+        return None, section, None, None, None, None
     if (show := _shown_setting(found.get("show"), groups)) is not None:
-        return None, None, None, show, None
-    return None, None, None, None, _draft(found.get("work"), projects, commands or [])
+        return None, None, None, show, None, None
+    if (draft := _draft(found.get("work"), projects, commands or [])) is not None:
+        return None, None, None, None, draft, None
+    return None, None, None, None, None, _making(found.get("project"), projects, commands or []) if making else None
+
+
+def _dropped(found: dict, sections: list[str], commands: list, projects: list[Project]) -> tuple[str, str]:
+    """Why hill-ops can't take what Claude offered, in _offer's order: the
+    first key it names, and why, in words; "unknown" if it names none."""
+    if "setting" in found:
+        return "setting", "no such setting, or no change to one of its choices"
+    if "command" in found:
+        word = str(found["command"]).strip().removeprefix(":").partition(" ")[0] or "it"
+        return "command", f"{word} isn't one of the app's commands"
+    if "help" in found:
+        return "help", f"the help has no section {found['help']}"
+    if "show" in found:
+        return "show", "no such setting"
+    if "work" in found:
+        proposed = found["work"]
+        name = proposed.get("project") if isinstance(proposed, dict) else None
+        if isinstance(proposed, dict) and not any(p.made and p.name == name for p in projects):
+            return "work", f"no project {name} to file in"
+        return "work", "no title or no goal"
+    if "project" in found:
+        proposed = found["project"]
+        name = proposed.get("name") if isinstance(proposed, dict) else None
+        if not can_make_projects():
+            return "project", "new-project isn't there to make it"
+        if any(p.made and p.name == name for p in projects):
+            return "project", f"{name} is a project already"
+        return "project", "not a name new-project takes, or it doesn't say what it is"
+    return "unknown", "it names no offer hill-ops knows"
+
+
+def replies_path() -> Path:
+    """Where keep_reply keeps Claude's raw replies: in the state folder,
+    apart from the event log, which Claude reads and keeps no question."""
+    return state_home() / "claude-replies.jsonl"
+
+
+def keep_reply(path: Path, app: str | None, kind: str, question: str | None, reply: str) -> None:
+    """Keep one of Claude's raw replies, as it came, for audit: a JSON line
+    with its time, app, kind ("question", "closing", "tip"), your question
+    and the reply, in a file only you can read, the latest REPLIES_KEPT."""
+    from datetime import datetime, timezone
+
+    row = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"), "app": app, "kind": kind,
+           "question": question, "reply": reply}
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        lines = []
+    lines = [*lines, json.dumps(row, ensure_ascii=False)][-REPLIES_KEPT:]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fresh = path.with_name(f"{path.name}.{os.getpid()}.new")
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(fresh, path)
 
 
 def _shown_setting(proposed: Any, groups: list[Group]) -> tuple[Group, Setting] | None:
@@ -601,7 +772,7 @@ def _draft(proposed: Any, projects: list[Project], commands: list) -> Draft | No
     `work` command among `commands`."""
     if not isinstance(proposed, dict):
         return None
-    project = next((p for p in projects if p.name == proposed.get("project")), None)
+    project = next((p for p in projects if p.made and p.name == proposed.get("project")), None)
     title, goal, done, gist = (proposed.get(k) for k in ("title", "goal", "done_when", "gist"))
     if project is None or not isinstance(title, str) or not title.strip() or not isinstance(goal, str) or not goal.strip():
         return None
@@ -610,6 +781,24 @@ def _draft(proposed: Any, projects: list[Project], commands: list) -> Draft | No
         project, clean_title(title), goal.strip(), done.strip() if isinstance(done, str) else "",
         " ".join(gist.split()) if isinstance(gist, str) else "", work_on,
     )
+
+
+def _making(proposed: Any, projects: list[Project], commands: list) -> Making | None:
+    """A project Claude offers to make, if new-project is there to make it,
+    its name is one new-project takes and no project has, and it says what
+    it is; with the work item to file in it, if it drafted one. `where` only
+    has to be a word: new-project knows the machines, and refuses any other."""
+    if not isinstance(proposed, dict) or not can_make_projects():
+        return None
+    name, what, where = proposed.get("name"), proposed.get("what"), proposed.get("where", "both")
+    if not isinstance(name, str) or not PROJECT_NAME.match(name) or any(p.made and p.name == name for p in projects):
+        return None
+    if not isinstance(what, str) or not what.strip() or not isinstance(where, str) or not MACHINE.fullmatch(where):
+        return None
+    folder = projects_dir() / name
+    item = proposed.get("work")
+    draft = _draft({**item, "project": name}, [Project(name, folder / "work", folder, brief=True)], commands) if isinstance(item, dict) else None
+    return Making(name, " ".join(what.split()), where, draft)
 
 
 def _command(proposed: Any, commands: list) -> str | None:

@@ -99,6 +99,84 @@ def test_an_answer_shows_without_its_offer_while_it_comes():
     assert shown("Press , for them.\n```") == "Press , for them."
 
 
+def test_an_offer_with_a_line_or_two_after_it_is_still_offered(tmp_path):
+    # work/042: Claude said what Ret does after the JSON, and the offer was gone.
+    from hill_ops.work import Project
+
+    projects = [Project("demo", tmp_path)]
+    work = json.dumps({"work": {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}})
+    for reply in (
+        f"demo can't yet.\n{work}\nRet files it in demo.",
+        f"demo can't yet.\n```json\n{work}\n```\nRet files it in demo.\n",
+        f"demo can't yet.\n{json.dumps(json.loads(work), indent=2)}\n\nRet files it in demo.\nNothing happens until then.",
+    ):
+        answer = parse_answer(reply, groups(tmp_path), [], None, projects)
+        assert answer.work is not None and answer.work.title == "Dark map", reply
+        assert answer.text.startswith("demo can't yet.") and "Ret files it in demo." in answer.text
+        assert "{" not in answer.text and "```" not in answer.text and answer.dropped is None
+
+
+def test_json_mentioned_in_an_answer_is_no_offer(tmp_path):
+    # Mentions, not offers: the matcher must not fire on these.
+    from hill_ops.work import Project
+
+    projects = [Project("demo", tmp_path)]
+    work = json.dumps({"work": {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}})
+    for reply in (
+        f"An offer looks like this:\n```json\n{work}\n```\nhill-ops reads it from the end of my answer.\n"
+        "Then Ret files it.\nNothing happens before.",  # an example, more prose after it
+        f"An offer looks like this: {work}, on its own line.",  # in prose
+        "Settings are a {group, key, value} triple.\nThat's all.",  # a brace in prose
+        "Use braces:\n{like this}\nand that.",  # a { line that isn't JSON, prose after
+    ):
+        answer = parse_answer(reply, groups(tmp_path), [], None, projects)
+        assert answer.work is None and answer.offer is None, reply
+        assert answer.text == reply.strip() and answer.dropped is None, reply
+
+
+def test_an_offer_hill_ops_cant_take_says_why(tmp_path):
+    # work/042: a dropped offer said nothing; Ret just read "ask".
+    from hill_ops.work import Project
+
+    g = groups(tmp_path)
+    projects = [Project("demo", tmp_path), Project("fresh", tmp_path / "fresh", made=False)]
+    work = {"project": "demo", "title": "Dark map", "goal": "The map follows the theme."}
+    cases = [
+        ({"work": {**work, "project": "elsewhere"}}, "work", "no project elsewhere to file in"),
+        ({"work": {**work, "project": "fresh"}}, "work", "no project fresh to file in"),
+        ({"work": {**work, "title": " "}}, "work", "no title or no goal"),
+        ({"work": "Dark map"}, "work", "no title or no goal"),
+        ({"command": "delete everything"}, "command", "delete isn't one of the app's commands"),
+        ({"help": "Nowhere"}, "help", "the help has no section Nowhere"),
+        ({"setting": {"group": "list", "key": ["nope"], "value": 1}}, "setting", "no such setting, or no change to one of its choices"),
+        ({"show": {"group": "list", "key": ["nope"]}}, "show", "no such setting"),
+        ({"tip": "A tip, in an answer"}, "unknown", "it names no offer hill-ops knows"),
+    ]
+    for offer, kind, why in cases:
+        answer = parse_answer(f"Here.\n{json.dumps(offer)}", g, ["List"], [["map", "", "the map"]], projects)
+        assert answer.offer is None and answer.dropped == (kind, why), offer
+        assert answer.text == "Here."
+    # A setting at its value now is nothing to offer, and no drop either.
+    same = parse_answer('Keep it.\n{"setting": {"group": "list", "key": ["notes", "sort"], "value": "title"}}', g, [])
+    assert same.dropped == ("setting", "no such setting, or no change to one of its choices")
+    # The JSON it ends with doesn't parse.
+    broken = parse_answer('Here.\n{"work": {"project": "demo", "title": "Dark map",}}', g, [], None, projects)
+    assert broken.offer is None and broken.dropped == ("unreadable", "its JSON doesn't parse")
+    assert parse_answer("Just text.", g, []).dropped is None
+
+
+def test_claudes_raw_replies_are_kept_private_and_bounded(tmp_path):
+    from hill_ops.claude import REPLIES_KEPT, keep_reply
+
+    path = tmp_path / "state" / "claude-replies.jsonl"
+    for i in range(REPLIES_KEPT + 5):
+        keep_reply(path, "demo", "question", f"q{i}", f"reply {i}\n{{\"work\": {{}}}}\nRet files it.")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert len(rows) == REPLIES_KEPT and rows[-1]["reply"].endswith("Ret files it.") and rows[0]["question"] == "q5"
+    assert {"time", "app", "kind", "question", "reply"} <= rows[-1].keys()
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
 def test_claude_runs_with_no_tools_and_none_of_your_settings():
     options = meta("haiku")["claudeCode"]["options"]
     assert options == {
@@ -164,7 +242,8 @@ def test_claude_reads_the_last_sessions_and_the_latest_events(tmp_path):
         lines = [json.dumps({"event": "hello", "n": n, "i": i}) for i in range(100)]
         (log_dir() / f"2026-09-{n + 10}T10-00-00-1.jsonl").write_text("\n".join([*lines, "not json"]) + "\n")
     current = tmp_path / "current.jsonl"
-    current.write_text(json.dumps({"event": "start"}) + "\n")
+    trace = [{"event": e, "app": None, "pane": "%3", "ms": 1} for e in ("focus", "focus.take", "focus.select", "focus.hidden")]
+    current.write_text("".join(json.dumps(e) + "\n" for e in [{"event": "start"}, *trace]))  # the focus's trace: not Claude's
     sessions = read_sessions(current)
     assert sessions[-1] == ("current", [{"event": "start"}])
     assert sum(len(events) for _, events in sessions) == EVENTS
@@ -179,6 +258,56 @@ def test_a_readme_is_read_only_if_its_text_and_up_to_a_length(tmp_path):
     assert read_docs(str(tmp_path / "id_rsa")) is None
     assert read_docs(str(tmp_path / "gone.md")) is None
     assert read_docs(None) is None
+
+
+def test_the_docs_a_readme_links_are_read_after_it_once_each_in_link_order(tmp_path):
+    app = tmp_path / "app"
+    (app / "docs").mkdir(parents=True)
+    (app / "docs" / "zoom.md").write_text("Zoom on a project with z.\n[back](../README.md) [marks](marks.md)\n")
+    (app / "docs" / "marks.md").write_text("Mark a note with m.\n")
+    (app / "docs" / "secret").write_text("no suffix")
+    (app / "docs" / "fenced.md").write_text("only in a code block")
+    (app / "docs" / "spanned.md").write_text("only in a code span")
+    (tmp_path / "outside.md").write_text("outside the app's folder")
+    (app / "README.md").write_text(
+        "# app\n\nSee [zoom](docs/zoom.md), [zoom again](docs/zoom.md#keys), [marks](./docs/marks.md),\n"
+        "[outside](../outside.md), [web](https://example.com/x.md), [mail](mailto:a@b.md), [secret](docs/secret),\n"
+        "[gone](docs/gone.md), ![shot](docs/shot.svg) and [itself](README.md).\n"
+        "`[spanned](docs/spanned.md)`\n```\n[fenced](docs/fenced.md)\n```\n"
+    )
+    docs = read_docs(str(app / "README.md"))
+    assert docs.startswith("# app\n")
+    assert "Zoom on a project with z." in docs and "Mark a note with m." in docs
+    assert docs.index("Zoom on a project") < docs.index("Mark a note")
+    assert docs.count("Zoom on a project") == 1 and docs.count("Mark a note") == 1
+    assert "(Linked from the README: docs/zoom.md)" in docs and "(Linked from the README: docs/marks.md)" in docs
+    for absent in ("outside the app's folder", "no suffix", "only in a code block", "only in a code span"):
+        assert absent not in docs
+    assert docs.count("# app\n") == 1
+
+
+def test_the_cap_covers_the_readme_and_its_linked_docs_together(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("a" * (DOCS_LENGTH // 2))
+    (tmp_path / "docs" / "b.md").write_text("b" * DOCS_LENGTH)
+    (tmp_path / "README.md").write_text("[a](docs/a.md) [b](docs/b.md)\n")
+    docs = read_docs(str(tmp_path / "README.md"))
+    assert docs.endswith("b\n(cut here)")
+    assert len(docs) == DOCS_LENGTH + len("\n(cut here)")
+    assert "a" * (DOCS_LENGTH // 2) in docs
+
+
+def test_claudes_first_message_holds_the_docs_the_readme_links(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "zoom.md").write_text("Zoom narrows the list to one project.\n")
+    readme = tmp_path / "README.md"
+    readme.write_text("# palace\n\n[Zoom](docs/zoom.md) has its own page.\n")
+    current = tmp_path / "current.jsonl"
+    current.write_text(json.dumps({"time": "2026-10-01T09:00:00+02:00", "event": "hello", "app": "palace"}) + "\n")
+    peer = Peer(writer=None, docs=str(readme), **PEER)
+    prompt = tip_prompt(None, Context().news(peer, groups(tmp_path), current, fresh=True))
+    assert "[Zoom](docs/zoom.md) has its own page." in prompt
+    assert "Zoom narrows the list to one project." in prompt
 
 
 def test_claude_hears_the_apps_overview_and_again_when_it_changes(tmp_path):
@@ -248,3 +377,73 @@ def test_claude_hears_the_other_apps_and_the_open_work_items_and_again_when_they
     # A project of ~/projects with nothing to do with the app: titles only, to keep the first message short.
     brief = Context().news(peer, [], None, True, [], [Project("arc", folder, tmp_path, brief=True)])
     assert "- arc 012 (waiting): Dark map" in brief and "The map follows the theme." not in "\n".join(brief)
+
+
+def new_project(tmp_path):
+    """~/projects with a new-project to make projects with (conftest points HILL_PROJECTS_DIR there)."""
+    from hill_ops.work import projects_dir
+
+    projects_dir().mkdir(exist_ok=True)
+    (projects_dir() / "new-project").write_text("#!/bin/sh\n")
+    return projects_dir()
+
+
+def test_an_answer_can_make_a_project_then_file_in_it(tmp_path):
+    from hill_ops.work import Project
+
+    g = groups(tmp_path)
+    toy = Project("toy", tmp_path / "toy" / "work", None, brief=True, made=False)
+    demo = Project("demo", tmp_path / "demo" / "work", tmp_path / "demo", brief=True)
+    item = {"title": "First thing.", "goal": "Try PConfig.", "gist": "They asked from palace."}
+    offer = {"project": {"name": "toy", "what": "a toy\nfor the PC", "where": "mac", "work": item}}
+    text = "toy isn't a project yet.\n" + json.dumps(offer)
+    assert parse_answer(text, g, [], None, [toy, demo]).project is None  # no new-project to make it with
+    root = new_project(tmp_path)
+    answer = parse_answer(text, g, [], None, [toy, demo])
+    making = answer.project
+    assert (making.name, making.what, making.where) == ("toy", "a toy for the PC", "mac")
+    assert making.work.title == "First thing" and making.work.gist == "They asked from palace."
+    assert making.work.project == Project("toy", root / "toy" / "work", root / "toy", brief=True)
+    assert answer.offer == "make toy a project of ~/projects, then file in it: First thing"
+    bare = parse_answer('Make it.\n{"project": {"name": "fresh", "what": "new"}}', g, [], None, [demo])
+    assert (bare.project.where, bare.project.work) == ("both", None) and bare.offer == "make fresh a project of ~/projects"
+    for wrong in ({"name": "demo", "what": "x"},  # a project already: file in it instead
+                  {"name": "Foo_bar", "what": "x"}, {"name": "../x", "what": "x"}, {"name": "x", "what": " "},
+                  # one lowercase word or nothing: it goes on new-project's command line
+                  {"name": "x", "what": "y", "where": "two words"}, {"name": "x", "what": "y", "where": "--public"},
+                  {"name": "x", "what": "y", "where": "Laptop"}, {"name": "x", "what": "y", "where": "laptop\n"},
+                  {"name": "x", "what": "y", "where": ""}, {"name": "x", "what": "y", "where": 3}):
+        assert parse_answer(json.dumps({"project": wrong}), g, [], None, [demo]).project is None, wrong
+    # Which machines there are is new-project's to say: it refuses one it doesn't know, and the strip shows that.
+    named = parse_answer('{"project": {"name": "fresh", "what": "new", "where": "laptop"}}', g, [], None, [demo])
+    assert named.project.where == "laptop"
+    assert parse_tip('{"tip": "x", ' + json.dumps(offer)[1:], g, []).project is None  # a tip never makes one
+
+
+def test_a_folder_that_isnt_a_project_yet_is_never_filed_in(tmp_path):
+    from hill_ops.work import Project
+
+    new_project(tmp_path)
+    toy = Project("toy", tmp_path / "toy" / "work", None, brief=True, made=False)
+    work = '{"work": {"project": "toy", "title": "Dark map", "goal": "The map follows the theme."}}'
+    assert parse_answer(work, groups(tmp_path), [], None, [toy]).work is None
+
+
+def test_claude_hears_it_can_make_projects_and_which_folders_arent_ones_yet(tmp_path):
+    from hill_ops.work import Project
+
+    peer = Peer(writer=None, **PEER)
+    folder = tmp_path / "toy" / "work"
+    folder.mkdir(parents=True)
+    toy = Project("toy", folder, None, brief=True, made=False)
+    assert "new-project" not in "\n".join(Context().news(peer, [], None, True, [], []))
+    new_project(tmp_path)
+    context = Context()
+    first = "\n".join(context.news(peer, [], None, True, [], [toy]))
+    assert "hill-ops can make a project of ~/projects with new-project" in first
+    assert "toy, a folder of ~/projects with a work folder, isn't a project yet" in first
+    assert "Open work items of toy" not in first
+    assert context.news(peer, [], None, False, [], [toy]) == []
+    made = Project("toy", folder, tmp_path / "toy", brief=True)
+    again = context.news(peer, [], None, False, [], [made])  # it became one: Claude hears its items
+    assert "Open work items of toy, which you can file in, as they are now:" in "\n".join(again)

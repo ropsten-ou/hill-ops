@@ -1,6 +1,8 @@
 import asyncio
 
+from textual import events
 from textual.app import App, ComposeResult
+from textual.pilot import _get_mouse_message_arguments
 
 from keyline import Key, Keyline
 
@@ -74,3 +76,32 @@ def test_right_text_goes_before_any_hint_does():
     assert "14:05" not in run(keys, size=(40, 3), right="14:05")["text"]
     # Room for the hints but not the text: the hints stay.
     assert run([("q", "quit")], size=(13, 3), right="14:05")["text"] == "  q  quit  "
+
+
+def drag(keys, start, end, size=(40, 3)):
+    """Press the button at column `start` and let it go at `end`, on the line."""
+    result = {}
+
+    async def go():
+        app = Demo(keys)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            # As the terminal sends them, through the app: Pilot's own mouse_up
+            # skips the app, which makes a click of a press and a release.
+            line = app.query_one(Keyline)
+            for event, x in ((events.MouseDown, start), (events.MouseMove, end), (events.MouseUp, end)):
+                app.post_message(event(**_get_mouse_message_arguments(line, (x, 0), button=1)))
+                await pilot.pause()
+            result["ran"] = app.ran
+
+    asyncio.run(go())
+    return result["ran"]
+
+
+def test_a_drag_that_ends_on_a_hint_runs_nothing():
+    # Selecting text along the line ends where the button is let go: that
+    # isn't a click on the hint there.
+    keys = [Key("n", "new", "app.note('new')"), Key("q", "quit", "app.note('quit')")]
+    assert drag(keys, 5, 12) == []  # from one hint to another
+    assert drag(keys, 0, 12) == []  # from between hints
+    assert drag(keys, 2, 5) == ["new"]  # within one hint, it's still a click on it

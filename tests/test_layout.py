@@ -302,3 +302,114 @@ def test_a_dragged_border_gives_the_nearest_widths(lab):
     assert geometry(tmux)[layout.app][2] == 70 and geometry(tmux)[claude][2] == 60
     tmux.run("resize-pane", "-t", claude, "-x", "37")
     assert layout.dragged(sizes(), 200) == [(CLAUDE_WIDTH, "20%")]
+
+
+# -- one pane at a time (work/047) --
+
+def narrow(tmux, layout, width=45, height=20):
+    """The window `width`×`height`, as a phone's would be, below Layout → One pane below."""
+    tmux.run("resize-window", "-t", "hill", "-x", str(width), "-y", str(height))
+    layout.one_below = 100
+
+
+def shown_alone(tmux, layout, pane):
+    """Only `pane` and the strip in the window, one over the other, each at its full width."""
+    panes = geometry(tmux)
+    assert set(panes) == {pane, layout.strip}, panes
+    assert panes[pane] == (0, 0, 45, 18) and panes[layout.strip] == (0, 19, 45, 1)
+    return panes
+
+
+def test_below_the_width_one_pane_shows_at_a_time(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
+    view, claude = layout.side["view"][1], layout.side["claude"][1]
+    shown_alone(tmux, layout, layout.app)  # the app's tab, to start with
+    assert [(place, shown) for place, _, shown in layout.tabs()] == [("app", True), ("view", False), ("claude", False)]
+    assert layout.select_tab("view") == view
+    shown_alone(tmux, layout, view)
+    assert tmux.run("display", "-p", "-t", view, "#{pane_active}") == "1"  # the tab takes the focus
+    assert layout.select_tab("claude") == claude
+    shown_alone(tmux, layout, claude)
+    assert {layout.app, view, claude} <= everywhere(tmux)  # the others run on, out of sight
+    for pane in (layout.app, view):
+        assert tmux.run("display", "-p", "-t", pane, "#{pane_width} #{pane_height}") == "45 18"  # never rewrapped
+    assert layout.shown() == {claude, layout.strip}
+    assert layout.relayout() == ["resize-pane -t %s -y #{@hill-height}" % layout.strip]  # nothing sizes the app
+
+
+def test_wider_again_the_columns_come_back(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
+    view, claude = layout.side["view"][1], layout.side["claude"][1]
+    layout.select_tab("claude")
+    tmux.run("resize-window", "-t", "hill", "-x", "200", "-y", "50")
+    layout.arrange()
+    panes = geometry(tmux)
+    assert set(panes) == {layout.app, view, claude, layout.strip}
+    assert panes[layout.app] == (0, 0, 50, 50) and panes[claude][2] == 60
+    assert layout.tabs() == []
+
+
+def test_off_keeps_the_columns_however_narrow(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.one_below = None
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
+    assert len(geometry(tmux)) == 4 and layout.tabs() == []
+
+
+def test_a_program_over_the_side_panes_gets_a_tab_and_gives_it_back(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
+    view = layout.side["view"][1]
+    layout.select_tab("view")
+    pane = layout.open_over(Side("micro", SLEEP))
+    shown_alone(tmux, layout, pane)
+    assert [place for place, _, shown in layout.tabs() if shown] == ["over"]
+    layout.select_tab("app")  # away from micro, which runs on
+    shown_alone(tmux, layout, layout.app)
+    layout.select_tab("over")
+    shown_alone(tmux, layout, pane)
+    layout.close_over()
+    shown_alone(tmux, layout, view)  # back to the tab it came from
+    assert pane not in everywhere(tmux)
+
+
+def test_another_claude_takes_the_tab_it_shows_in(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.set_side(Side("preview", SLEEP), Side("Claude 1", SLEEP))
+    first = layout.side["claude"][1]
+    layout.select_tab("claude")
+    layout.set_side(Side("preview", SLEEP), Side("Claude 2", SLEEP))
+    second = layout.side["claude"][1]
+    shown_alone(tmux, layout, second)
+    assert first in everywhere(tmux)  # parked, out of sight
+
+
+def test_the_shown_tab_ended_or_gone_gives_the_app_back(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.set_side(Side("preview", SLEEP), Side("Claude", SLEEP))
+    view, claude = layout.side["view"][1], layout.side["claude"][1]
+    layout.select_tab("claude")
+    layout.end({"Claude"})
+    shown_alone(tmux, layout, layout.app)
+    assert claude not in everywhere(tmux)
+    layout.select_tab("view")
+    tmux.run("kill-pane", "-t", view)  # it exited on its own
+    assert layout.forget(everywhere(tmux)) == ["preview"]
+    shown_alone(tmux, layout, layout.app)
+    assert [place for place, _, _ in layout.tabs()] == ["app"]
+
+
+def test_starting_narrow_the_app_shows_alone(lab):
+    tmux, layout = lab
+    narrow(tmux, layout)
+    layout.arrange()
+    shown_alone(tmux, layout, layout.app)
+    assert layout.home() == layout.app

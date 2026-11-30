@@ -107,3 +107,22 @@ def test_a_program_runs_through_the_relay_on_a_terminal_of_its_own():
         _, status = os.waitpid(pid, 0)
         os.close(fd)
     assert os.waitstatus_to_exitcode(status) == 3
+
+
+def test_the_relay_tells_its_program_it_runs_behind_it():
+    # hill work/125: so the program's Hover leaves the asking for the focus to the relay.
+    def relayed(env):
+        pid, fd = pty.fork()
+        if pid == 0:
+            os.execve(sys.executable, [sys.executable, "-c", "import sys; from hill_ops.relay import run; sys.exit(run(sys.argv[1:]))",
+                                       sys.executable, "-c", "import os; print('<%s>' % os.environ.get('HILL_RELAYED'))"], env)
+        try:
+            seen = read_until(fd, b">")
+        finally:
+            os.waitpid(pid, 0)
+            os.close(fd)
+        return seen[seen.index(b"<") + 1:seen.index(b">")].decode()
+
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE") and not k.startswith("HILL_")}
+    assert relayed(env) == "None"  # outside tmux, nothing to tell
+    assert relayed({**env, "TMUX": "/tmp/tmux-1/x,1,0", "TMUX_PANE": "%9"}) == "/tmp/tmux-1/x,1,0 %9"

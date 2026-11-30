@@ -3,7 +3,13 @@ import os
 import stat
 import time
 
-from hill_ops.events import EventLog, command_words, log_dir, prune, used_words
+import re
+from pathlib import Path
+
+from hill_ops.events import (
+    EVENTS, EventLog, command_words, log_dir, prune, settings_words, used_refused, used_words,
+)
+from settings_panel.model import Group, Setting
 from hill_ops.paths import state_home
 
 
@@ -47,8 +53,14 @@ def test_logs_older_than_a_month_are_removed(state_home):
     month_ago = time.time() - 31 * 86400
     for path in (old, other):
         os.utime(path, (month_ago, month_ago))
+    crashes = state_home / "crashes"  # the strip's tracebacks (work/054), as old go too
+    crashes.mkdir()
+    for name in ("old.txt", "recent.txt"):
+        (crashes / name).write_text("Traceback\n")
+    os.utime(crashes / "old.txt", (month_ago, month_ago))
     prune()
     assert sorted(p.name for p in log_dir().iterdir()) == ["notes.txt", "recent.jsonl"]
+    assert [p.name for p in crashes.iterdir()] == ["recent.txt"]
 
 
 COMMANDS = [["rename", "TITLE", "rename the note"], ["settings", "[GROUP]", "the settings", ["list", "sync"]]]
@@ -72,6 +84,8 @@ def test_a_use_keeps_only_the_apps_own_words():
     assert used_words({"action": "move(-7)", "by": "click", "part": "Map"}, SECTIONS)["action"] == "move(-7)"
     assert used_words({"action": "app.cursor_down", "by": "key", "part": "Map"}, SECTIONS)["action"] == "app.cursor_down"
     assert used_words({"action": "scroll_down", "by": "wheel", "part": "Preview"}, SECTIONS)["by"] == "wheel"
+    # The app acting on its own once you've been away (hill-ops work/053: palace's restart when idle).
+    assert used_words({"action": "restart", "by": "idle", "part": "List"}, SECTIONS)["by"] == "idle"
     # Never a title, a path, typed text, nor a part the app's help doesn't name.
     for bad in (
         {"action": "Pause and resume", "by": "key", "part": "List"},
@@ -85,6 +99,104 @@ def test_a_use_keeps_only_the_apps_own_words():
         {"action": ["search"], "by": "key", "part": "List"},
     ):
         assert used_words(bad, SECTIONS) is None, bad
+
+
+def test_a_use_keeps_a_few_fixed_words_of_context_and_drops_the_rest():
+    # palace's list says what kind of line a pick or a fold was on, never which (hill work/113).
+    words = {"line": "item", "turn": "yours", "overview": "quiet", "fold": "open", "zoomed": "yes", "lines": 212}
+    assert used_words({"action": "select_cursor", "by": "click", "part": "List"} | words, SECTIONS) == {
+        "action": "select_cursor", "by": "click", "part": "List"} | words
+    # A word out of its set, or one the log doesn't know, is dropped; the use is kept.
+    for bad in ({"line": "hill/work"}, {"fold": "sideways"}, {"turn": "Pierre"}, {"overview": "yes"}, {"zoomed": True},
+                {"lines": "212"}, {"lines": -1}, {"lines": 10**6}, {"lines": True}, {"title": "Secret plans"}):
+        assert used_words({"action": "toggle_node", "by": "key", "part": "List"} | bad, SECTIONS) == {
+            "action": "toggle_node", "by": "key", "part": "List"}, bad
+
+
+def test_a_refused_use_keeps_the_field_that_failed_never_its_value():
+    # A word palace sends before hill-ops knows it leaves a trace (work/057), with the
+    # action's name when that passed, since it's code, never what the field held.
+    assert used_refused({"action": "Secret plans", "by": "key", "part": "List"}, SECTIONS) == {"field": "action"}
+    assert used_refused({"action": ["search"], "by": "key", "part": "List"}, SECTIONS) == {"field": "action"}
+    assert used_refused({"action": "zoom", "by": "voice", "part": "List"}, SECTIONS) == {"field": "by", "action": "zoom"}
+    assert used_refused({"action": "zoom", "by": "key", "part": "Dear diary"}, SECTIONS) == {"field": "part", "action": "zoom"}
+    assert used_refused({"action": "zoom", "by": "key"}, SECTIONS) == {"field": "part", "action": "zoom"}
+    # A use the log keeps isn't refused, a dropped context word included.
+    assert used_refused({"action": "zoom", "by": "key", "part": "List", "title": "Secret"}, SECTIONS) is None
+
+
+def test_refused_uses_fold_into_a_run_of_their_own(state_home):
+    log = EventLog.new()
+    log.use("palace", action="zoom", by="key", part="List")
+    log.use("palace", event="used.dropped", field="by", action="zoom")
+    log.use("palace", event="used.dropped", field="by", action="zoom")
+    log.flush()
+    assert [(e["event"], e["times"]) for e in lines(log.path)] == [("used", 1), ("used.dropped", 2)]
+
+
+def test_every_event_recorded_is_in_the_contract():
+    # Read from the calls themselves: a `record("x"` or `trace("x"` with the event as its
+    # first argument, not the word anywhere (a docstring, a comment, a test).
+    src = Path(__file__).parents[1] / "src" / "hill_ops"
+    call = re.compile(r"""(?:\.|\b)(?:record|trace|use)\(\s*(?:"([a-z.]+)"|[^)]*\bevent="([a-z.]+)")""")
+    recorded = {a or b for path in src.glob("*.py") for a, b in call.findall(path.read_text())}
+    assert {"start", "tree.open", "used.dropped"} <= recorded  # the reader finds them
+    assert sorted(recorded - set(EVENTS)) == []
+
+
+def test_the_contract_reader_skips_mentions():
+    call = re.compile(r"""(?:\.|\b)(?:record|trace|use)\(\s*(?:"([a-z.]+)"|[^)]*\bevent="([a-z.]+)")""")
+    mention = '''# the panel will record("nope") one day
+    x = 'self.record' + '("nada")'
+    recorded_ok = True
+    '''
+    assert [a or b for a, b in call.findall(mention)] == ["nope"]  # a comment's call reads as one: the cautious error
+
+
+def test_a_use_says_whether_it_did_anything_and_where_a_click_that_hit_nothing_landed():
+    # work/057: `outcome` done or noop; a click that hit nothing is the action `nothing`,
+    # with `on` the kind of thing under it, never which.
+    assert used_words({"action": "tick", "by": "key", "part": "List", "outcome": "noop"}, SECTIONS)["outcome"] == "noop"
+    assert used_words({"action": "tick", "by": "key", "part": "List", "outcome": "done"}, SECTIONS)["outcome"] == "done"
+    for on in ("blank", "header", "text", "border", "mark"):
+        assert used_words({"action": "nothing", "by": "click", "part": "Preview", "on": on}, SECTIONS)["on"] == on
+    for bad in ({"outcome": "failed"}, {"outcome": True}, {"on": "Secret plans"}, {"on": "the title"}):
+        assert used_words({"action": "nothing", "by": "click", "part": "List"} | bad, SECTIONS) == {
+            "action": "nothing", "by": "click", "part": "List"}, bad
+
+
+class Store:
+    def __init__(self, data):
+        self.data = data
+
+    def get(self, key):
+        return self.data.get(key)
+
+
+def test_the_settings_in_force_keep_only_values_among_their_choices():
+    # The settings a session ran with (work/057), named as `:set` names them; a value
+    # set by hand that isn't one of the choices, which might be a path, is left out.
+    store = Store({("notes", "sort"): "modified", ("notes", "folder"): "~/Secret plans", ("theme",): "nord"})
+    group = Group("list", "List", "demo", store, [
+        Setting(("notes", "sort"), "Sort by", "", ["title", "modified"], "title"),
+        Setting(("notes", "preview"), "Preview", "", [False, True], True),  # unset: its default
+        Setting(("notes", "folder"), "Folder", "", ["~/notes"], "~/notes"),
+        Setting(("weeks",), "Weeks", "", [4, 8, 12], 8),
+        Setting(("theme",), "Theme", "", lambda: ["nord", "textual-dark"], "textual-dark"),
+    ])
+    assert settings_words([group]) == {
+        "list.notes.sort": "modified", "list.notes.preview": True, "list.weeks": 8, "list.theme": "nord",
+    }
+
+
+def test_a_run_of_uses_folds_only_with_the_same_words(state_home):
+    log = EventLog.new()
+    log.use("palace", action="scroll_down", by="wheel", part="List")
+    log.use("palace", action="scroll_down", by="wheel", part="List", zoomed="yes")  # a word the run lacks
+    log.use("palace", action="scroll_down", by="wheel", part="List", zoomed="yes")
+    log.use("palace", action="scroll_down", by="wheel", part="List")  # the run has one this lacks
+    log.flush()
+    assert [(e.get("zoomed"), e["times"]) for e in lines(log.path)] == [(None, 1), ("yes", 2), (None, 1)]
 
 
 def test_uses_of_one_key_in_a_row_fold_into_one_line(state_home):

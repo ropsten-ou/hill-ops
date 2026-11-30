@@ -24,7 +24,7 @@ import subprocess
 import termios
 import tty
 
-from hill_client import Hover
+from hill_client import RELAYED, Hover
 
 BUTTONS, DRAGS, MOVES, FOCUS, SGR = 1000, 1002, 1003, 1004, 1006
 """The terminal modes the relay follows: which of the mouse's doings are
@@ -132,6 +132,9 @@ def run(argv: list[str]) -> int:
     if pid == 0:  # the program, on its terminal
         try:
             fcntl.ioctl(0, termios.TIOCSWINSZ, size)
+            if os.environ.get("TMUX") and os.environ.get("TMUX_PANE"):
+                # hill-client's Hover leaves the asking for the focus to the relay (hill work/125).
+                os.environ[RELAYED] = f"{os.environ['TMUX']} {os.environ['TMUX_PANE']}"
             os.execvp(argv[0], argv)
         except OSError as e:
             os.write(2, f"hill-ops: {argv[0]}: {e.strerror}\n".encode())

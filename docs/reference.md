@@ -14,12 +14,13 @@ hill-ops · applies right away.
 - **Claude width** (`layout.layout.claude`): How much of the window's width the Claude pane takes, on the right of the app's panes; off hides it. Choices: `off`, `15%`, `20%`, `25%`, `30%`, `35%`, `40%`, `45%`, `50%`. Default: `30%`.
 - **Panel height** (`layout.panel_height`): How much of the window this panel covers. Choices: `1/4`, `1/3`, `1/2`. Default: `1/3`.
 - **Claude's side** (`layout.layout.panel_claude`): How much of the panel's width Claude takes, on its right: aligned under the Claude pane (half the panel without one), or a share of the panel, as dragging the border between them sets. Under 100 columns Claude goes under the settings. Choices: `aligned`, `25%`, `30%`, `35%`, `40%`, `45%`, `50%`, `55%`, `60%`, `65%`, `70%`, `75%`. Default: `aligned`.
+- **One pane below** (`layout.layout.one_below`): Below this many columns, such as on a phone, one pane shows at a time at the window's full width, with tabs in the strip to move between them; off keeps the panes side by side however narrow. Choices: `off`, `60`, `80`, `100`, `120`. Default: `100`.
 
 ### Hill
 
 hill-ops · applies right away.
 
-- **Open at start** (`hill.open_at_start`): Open the panel as hill-ops starts, on the app's overview, the app keeping the focus; or keep the strip to one row until it's asked for. Choices: `false` (off), `true` (on). Default: `true`.
+- **Open at start** (`hill.open_at_start`): Open the panel as hill-ops starts, on the app's overview, the app keeping the focus; or keep the strip to one row until it's asked for. Never while one pane shows at a time, where it would cover the tabs. Choices: `false` (off), `true` (on). Default: `true`.
 - **Group tabs** (`hill.tabs`): Show the group tabs above the settings, or below them. Choices: `top`, `bottom`. Default: `top`.
 - **Clock** (`hill.clock`): The time at the strip's right end: in the locale's format, 12-hour, 24-hour, or off. On a narrow strip it goes before the app's keys do. Choices: `locale`, `12-hour`, `24-hour`, `off`. Default: `locale`.
 - **Event log** (`hill.events`): Keep a month of commands, settings and help you use, for Claude; never your text. Choices: `false` (off), `true` (on). Default: `true`.
@@ -50,5 +51,6 @@ Typed after `:` on the panel's line.
 - `← →`: panel, on the tabs (↑ from the first row): switch tab
 - `Ret`: panel's line: run the command, ask Claude, or take what it offers; question: answer it
 - `PgUp PgDn`: panel: scroll Claude's answer
+- `Alt-w`: panel: copy the conversation with Claude, with what has scrolled off
 - `drag a border`: resize the panes beside it; the widths snap to Layout's steps, and are kept
 - `Alt-c`: panel: another tip from Claude, as a click on the tip does; help: a tip about what's shown

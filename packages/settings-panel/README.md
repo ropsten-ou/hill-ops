@@ -86,20 +86,32 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
   than settings, such as what's due across projects: `Listing(id, name,
   where, entries, on_pick, verb="open", empty="Nothing here.", on_move=None,
   selected="")`. Each line
-  is an `Entry(text, help="", id="", separator=False)`, its text a string
+  is an `Entry(text, help="", id="", separator=False, label="")`, its text a string
   or Rich Text; the description under the list is the selected line's
   `help`, or `where`. A `separator` is a rule across the list's width,
   redrawn as it changes, to split the lines: ↑↓ step over it, a click on
-  it does nothing, and it's never `entry`.
+  it does nothing, and it's never `entry`. A separator's `label` names the
+  group under it at its left, `── replica ──────`.
   A Listing is always a list: ↑↓ move, and Ret (shown as `verb`), or a
   click on the selected line, calls `on_pick(entry)`; the settings' other
   keys do nothing there, and `empty` shows while it has no lines. The
   cursor starts on the line whose `id` is `selected`, else the first, and
   each move, by ↑↓ or a click on another line, calls `on_move(entry)`, so
-  that something else can follow the cursor. While open, `entry` is the
-  selected line (None elsewhere), `count()` how many lines or settings the
-  group shown has, `show_entries(id, entries)` gives a Listing new lines,
-  keeping the selected one by its `id`, and `select_entry(id, line_id)`
+  that something else can follow the cursor. A click acts on the line the
+  button went down on, by its `id`, wherever it is when it comes up, and
+  nothing if it has gone. While open, `entry` is the selected line (None
+  elsewhere, and while nothing is selected), `count()` how many lines or
+  settings the group shown has, and `show_entries(id, entries)` gives a
+  Listing new lines, in place: the rows it has are redrawn and only the
+  rows that come or go are mounted or removed, and the selected line stays
+  selected, by its `id`, at the same row on screen. If it has gone, nothing
+  is selected (`lost` holds the Listing's id) until ↑↓ or a click: ↓ goes
+  to the line now in its place. While the Listing is held (`holding()`: a
+  key, click or scroll in it under `HOLD_SECONDS`, 3, ago, or the mouse
+  over it under `HOVER_SECONDS`, 15, since its last move there), lines that
+  differ only in text show at once, and lines that come, go or move wait in
+  `held`, the latest kept, checked every `HOLD_CHECK` seconds, until the
+  hold ends. `select_entry(id, line_id)`
   puts its cursor on the first line with `line_id`, unless it's on one
   already, without calling `on_move`, so that following something else
   doesn't echo back to it; it gives False if there's no such line. A

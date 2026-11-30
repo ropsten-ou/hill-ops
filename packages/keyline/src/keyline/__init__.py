@@ -26,7 +26,8 @@ class Key:
 
 class Keyline(Widget):
     """Key hints on one line. Hints that don't fit are dropped from the end,
-    so list the most useful first. Clicking a hint runs its action. `right`
+    so list the most useful first. Clicking a hint runs its action; a drag
+    that ends on one, such as one selecting text, doesn't. `right`
     is text at the line's right end, such as a clock; it shows only while
     every hint fits, so it goes before any hint does.
 
@@ -61,6 +62,7 @@ class Keyline(Widget):
         self._keys = [self._key(k) for k in keys]
         self._right = right
         self._spans: list[tuple[int, int, Key]] = []
+        self._pressed: Key | None = None
 
     @staticmethod
     def _key(key: Key | tuple) -> Key:
@@ -118,8 +120,14 @@ class Keyline(Widget):
                 return key
         return None
 
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pressed = self.key_at(event.x)
+
     async def on_click(self, event: events.Click) -> None:
-        key = self.key_at(event.x)
-        if key is not None and key.action:
+        # Textual makes a click of any press and release over the line, so
+        # a drag that selects text along it would run the hint it ends on:
+        # a hint runs only when the button went down on it too.
+        key, pressed, self._pressed = self.key_at(event.x), self._pressed, None
+        if key is not None and key == pressed and key.action:
             event.stop()
             await self.app.run_action(key.action, self.screen)

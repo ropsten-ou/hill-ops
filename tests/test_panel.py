@@ -1,20 +1,23 @@
 import asyncio
 import json
+import os
 import re
 import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from textual import events
+from textual.pilot import _get_mouse_message_arguments
 
 from keyline import Keyline
 from settings_panel import SettingsScreen
 import hill_ops.panel
-from hill_ops.events import EVENTS, EventLog
-from hill_ops.layout import PANEL_CLAUDE
+from hill_ops.events import EVENTS, SNAPSHOTS, TRACE, EventLog
+from hill_ops.layout import ONE_PANE, PANEL_CLAUDE
 from hill_ops.panel import Panel, SettingsApp
 from hill_ops.screens import HelpScreen, PanelScreen
 from hill_client import Client
@@ -56,17 +59,32 @@ class FakeTmux:
     focus is the one last selected, the app's (%0) to start with. A new
     window's pane is %10, %11 and so on. What tmux's control mode reports
     comes from `report()`, and `signal()` ends a `wait()`. A pane's width is
-    in `widths`, 30 if it isn't."""
+    in `widths`, 30 if it isn't. A `; set -g @hill-mouse-at N` after a
+    command is a command of its own: N goes in `stamps`, with the pane
+    selected (hill work/125). The window is `window_width` wide, 200 unless
+    a test makes it narrow."""
 
     def __init__(self):
         self.calls = []
+        self.stamps = []
         self.widths = {}
         self.active = "%0"
+        self.window_width = 200  # wider than Layout → One pane below
         self.next_pane = 10
         self.reports = asyncio.Queue()
         self.signals = {}
 
     def run(self, *args):
+        if args[:2] == ("if", "-F") and args[3].startswith("select-pane -t "):
+            # The panel's take for a mouse move: granted, as when no newer move took the focus.
+            self.calls.append(args)
+            words = args[3].split()
+            self.active = words[2]
+            self.stamps.append((words[2], int(words[-1])))
+            return self.active
+        if args[-5:-1] == (";", "set", "-g", "@hill-mouse-at"):
+            args, stamp = args[:-5], args[-1]
+            self.stamps.append((args[2] if args[:2] == ("select-pane", "-t") else None, int(stamp)))
         self.calls.append(args)
         if args[:2] == ("select-pane", "-t"):
             self.active = args[2]
@@ -85,6 +103,8 @@ class FakeTmux:
             return "0"
         if args[-1:] == ("#{window_width} #{window_height}",):
             return "80 30"
+        if args[-1:] == ("#{window_width}",):
+            return str(self.window_width)
         return "30" if args[:2] == ("display", "-p") else ""
 
     def report(self, name, *args):
@@ -121,10 +141,12 @@ async def until(condition, what="condition"):
     raise AssertionError(f"timed out waiting for {what}")
 
 
-def run_panel(env, script, event_log=None):
-    """Run `script(panel, pilot, tmux)` against a strip in a 80×1 terminal."""
+def run_panel(env, script, event_log=None, window_width=200):
+    """Run `script(panel, pilot, tmux)` against a strip in a 80×1 terminal,
+    in a window `window_width` wide."""
     async def go():
         tmux = FakeTmux()
+        tmux.window_width = window_width
         panel = Panel(Path(env.socket), app_pane="%0", tmux=tmux, event_log=event_log)
         async with panel.run_test(size=(80, 1)) as pilot:
             await pilot.pause()
@@ -210,6 +232,8 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
             {"id": "a/1.md", "text": [["● ", "red"], ["first item", ""]], "help": "waits for your go"},
             {"separator": True},
             {"id": "b/2.md", "text": "second item", "help": ""},
+            {"separator": True, "label": "later"},
+            {"id": "c/9.md", "text": "ninth item", "help": ""},
             "not a line",
         ]
         demo.send("overview", title="Overview", where="work items", verb="select", lines=lines)
@@ -222,7 +246,7 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
         tabs = [str(t.render()) for t in screen.query(".tab")]
         group = screen.group.id
         rows = [str(r.render()) for r in screen.query("#body .row") if not r.has_class("-separator")]
-        rule = screen.query_one("#body .row.-separator").render_line(0).text
+        rule, named = (r.render_line(0).text for r in screen.query("#body .row.-separator"))
         screen.set_focus(None)  # the settings, not the line
         await pilot.press("down", "enter")
         await until(lambda: picked, "overview.pick")
@@ -230,13 +254,14 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
         await until(lambda: [str(r.render()) for r in screen.query("#body .row")] == ["third item"], "new lines")
         demo.close()
         await task
-        return tabs, group, rows, rule, picked, isinstance(panel.screen, PanelScreen)
+        return tabs, group, rows, rule, named, picked, isinstance(panel.screen, PanelScreen)
 
-    tabs, group, rows, rule, picked, still_open = run_panel(env, script, log)
+    tabs, group, rows, rule, named, picked, still_open = run_panel(env, script, log)
     assert tabs[0] == "1 Overview" and "2 List" in tabs
     assert group == "demo:overview"
-    assert rows == ["● first item", "second item"]
+    assert rows == ["● first item", "second item", "ninth item"]
     assert set(rule) == {"─"} and len(rule) > 60  # across the panel, at 80 columns
+    assert named.startswith("── later ─") and len(named) == len(rule)  # its label names the group under it
     assert picked  # down stepped over the separator == [{"id": "b/2.md"}]
     assert still_open
     events = [json.loads(line) for line in (env.root / "events.jsonl").read_text().splitlines()]
@@ -244,18 +269,22 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
     assert "b/2.md" not in (env.root / "events.jsonl").read_text()
 
 
-def test_the_overviews_cursor_and_the_apps_selection_follow_each_other(env):
+def test_the_overviews_cursor_is_its_own(env):
+    """The panel's cursor and the app's selection don't follow each other
+    (work/142): a move in the Overview tells the app nothing, the app's
+    `overview.select` is no message any more, and a pick still goes."""
     async def script(panel, pilot, tmux):
         heard = []
         demo = Client(env.socket, "demo", env.profile)
-        demo.on("overview.cursor", heard.append)
+        demo.on("overview.cursor", lambda params: heard.append(("cursor", params)))
+        demo.on("overview.pick", lambda params: heard.append(("pick", params)))
         task = asyncio.create_task(demo.run())
         await until(lambda: panel.hub.active is not None, "hello")
         lines = [{"id": "a/1.md", "text": "first"}, {"separator": True}, {"id": "b/2.md", "text": "second"},
                  {"id": "c/3.md", "text": "third"}]
         demo.send("overview", title="Overview", lines=lines)
-        demo.send("overview.select", id="b/2.md")  # before the panel opens
-        await until(lambda: panel.hub.active.overview_selected == "b/2.md", "selected")
+        demo.send("overview.select", id="b/2.md")  # an older palace's: nothing
+        await until(lambda: panel.hub.active.overview is not None, "overview")
         demo.send("command.open")
         await pilot.resize_terminal(80, 10)
         await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
@@ -264,21 +293,104 @@ def test_the_overviews_cursor_and_the_apps_selection_follow_each_other(env):
         seen = [screen.entry.id]
         screen.set_focus(None)
         await pilot.press("down")
-        await until(lambda: heard, "overview.cursor")
-        demo.send("overview.select", id="a/1.md")  # the app moved: the cursor follows, unheard
-        await until(lambda: screen.entry.id == "a/1.md", "follows")
-        demo.send("overview.select", id="z/9.md")  # not in the overview: the cursor stays
+        seen.append(screen.entry.id)
+        demo.send("overview.select", id="a/1.md")
         demo.send("overview", title="Overview", lines=lines)
         await pilot.pause()
         await pilot.pause()
         seen.append(screen.entry.id)
+        await pilot.press("enter")
+        await until(lambda: heard, "pick")
         demo.close()
         await task
         return seen, heard
 
     seen, heard = run_panel(env, script)
-    assert seen == ["b/2.md", "a/1.md"]
-    assert heard == [{"id": "c/3.md"}]
+    assert seen == ["a/1.md", "b/2.md", "b/2.md"]  # the cursor goes only where you move it
+    assert heard == [("pick", {"id": "b/2.md"})]
+
+
+def test_a_click_in_the_overview_picks_and_a_later_overview_keeps_the_app(env):
+    """The panel's own item_clicked takes the line a click was pressed on
+    (work/142: its override missed the new argument, and a click on an
+    overview line raised); the app stays on the channel through the
+    overviews that come after, held while the click's hold lasts."""
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile)
+        demo.on("overview.pick", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        lines = [{"id": f"x/{n}.md", "text": f"line {n}"} for n in range(6)]
+        demo.send("overview", title="Overview", lines=lines)
+        await until(lambda: panel.hub.active.overview is not None, "overview")
+        demo.send("command.open")
+        await pilot.resize_terminal(80, 20)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        screen = panel.screen
+        screen.set_focus(None)
+        await pilot.click(screen.items()[2])
+        await pilot.pause()
+        await pilot.click(screen.items()[2])
+        await until(lambda: heard, "pick")
+        demo.send("overview", title="Overview", lines=[{"id": "y.md", "text": "new"}, *lines])
+        await pilot.pause()
+        held = [str(w.render()) for w in screen.items()][:2]
+        screen._touched = 0.0  # the hold ends
+        await until(lambda: str(screen.items()[0].render()) == "new", "released")
+        alive = panel.hub.active is not None
+        demo.close()
+        await task
+        return heard, held, alive, screen.entry.id
+
+    heard, held, alive, selected = run_panel(env, script)
+    assert heard == [{"id": "x/2.md"}]
+    assert held == ["line 0", "line 1"]  # the click holds the lines a moment
+    assert alive and selected == "x/2.md"
+
+
+def test_a_pick_reaches_the_app_after_it_restarts_with_the_panel_open(env):
+    """The panel stays open while the app quits and starts again: a line
+    picked goes to the new connection, not the old one's closed writer
+    (work/051); a move goes nowhere (work/142)."""
+    async def script(panel, pilot, tmux):
+        old_heard, new_heard = [], []
+        old = Client(env.socket, "demo", env.profile)
+        old.on("overview.pick", old_heard.append)
+        old.on("overview.cursor", old_heard.append)
+        task = asyncio.create_task(old.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        lines = [{"id": "a/1.md", "text": "first"}, {"id": "b/2.md", "text": "second"}]
+        old.send("overview", title="Overview", lines=lines)
+        await until(lambda: panel.hub.active.overview is not None, "overview")
+        old.send("command.open")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        old.close()
+        await task
+        await until(lambda: panel.hub.active is None, "bye")
+        new = Client(env.socket, "demo", env.profile)
+        new.on("overview.pick", lambda params: new_heard.append(("pick", params)))
+        new.on("overview.cursor", lambda params: new_heard.append(("cursor", params)))
+        task = asyncio.create_task(new.run())
+        await until(lambda: panel.hub.active is not None, "hello again")
+        new.send("overview", title="Overview", lines=lines)
+        await until(lambda: panel.hub.active.overview is not None, "overview again")
+        screen = panel.screen
+        screen.set_focus(None)
+        await pilot.press("down", "enter")
+        await until(lambda: new_heard, "pick")
+        await pilot.pause()
+        new.close()
+        await task
+        return old_heard, new_heard, isinstance(panel.screen, PanelScreen)
+
+    old_heard, new_heard, still_open = run_panel(env, script)
+    assert still_open
+    assert old_heard == []
+    assert new_heard == [("pick", {"id": "b/2.md"})]
 
 
 def test_a_click_on_a_hint_runs_it_in_the_app(env):
@@ -310,6 +422,25 @@ def test_a_taller_panel_applies_while_open(env):
         return tmux.calls
 
     assert ("resize-pane", "-t", "%1", "-y", "15") in run_panel(env, script)
+
+
+def test_hello_logs_the_apps_version_when_it_is_a_version(env):
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        for app, version in (("demo", "e97ff94-dirty"), ("other", "Secret plans"), ("third", "/home/x/notes"),
+                             ("fourth", None)):
+            client = Client(env.socket, app, env.profile, version=version)
+            task = asyncio.create_task(client.run())
+            await until(lambda: panel.hub.active is not None and panel.hub.active.app == app, f"{app}'s hello")
+            client.close()
+            await task
+
+    run_panel(env, script, log)
+    hellos = [e for e in events_of(log) if e["event"] == "hello"]
+    assert [(e["app"], e.get("version")) for e in hellos] == [
+        ("demo", "e97ff94-dirty"), ("other", None), ("third", None), ("fourth", None),
+    ]
 
 
 def test_a_profile_is_remembered_after_hello(env):
@@ -415,6 +546,52 @@ TREE = [
     ["x", "broken", "explode"],
 ]
 TREE_KEYS = [(",", "settings", "app.settings"), ("Space", "keys", "hill.tree")]
+
+
+def test_a_command_carries_the_overviews_cursor(env):
+    """A command, entered on the line or picked in the key tree, carries
+    the id of the Overview's line the cursor was last moved to, so the app
+    can ask when that isn't its own selection (hill work/164); before any
+    move, none."""
+    async def script(panel, pilot, tmux):
+        lines = []
+        demo = Client(env.socket, "demo", env.profile, TREE_KEYS, COMMANDS, HELP, tree=TREE)
+        demo.on("command", lines.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("overview", title="Overview", lines=[{"id": "a/1.md", "text": "first"}, {"id": "b/2.md", "text": "second"}])
+        await until(lambda: panel.hub.active.overview is not None, "overview")
+        panel.run_command("new before")  # no move yet
+        await until(lambda: len(lines) == 1, "the first command")
+        demo.send("command.open")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        panel.screen.set_focus(None)
+        await pilot.press("down")  # to b/2.md
+        panel.run_command("new after")
+        await until(lambda: len(lines) == 2, "the second command")
+        await until(lambda: not isinstance(panel.screen, PanelScreen), "the panel closed")  # it opened as the command line
+        demo.send("tree.open")
+        await pilot.resize_terminal(80, 7)
+        await until(lambda: type(panel.screen).__name__ == "TreeScreen", "the tree")
+        await pilot.press("s", "p")
+        await until(lambda: len(lines) == 3, "the tree's command")
+        demo.send("overview", title="Overview", lines=[{"id": "a/1.md", "text": "first"}])  # b/2.md went
+        await until(lambda: len(panel.hub.active.overview["lines"]) == 1, "the new overview")
+        panel.run_command("new gone")
+        await until(lambda: len(lines) == 4, "the command after it went")
+        demo.close()
+        await task
+        return lines
+
+    lines = run_panel(env, script)
+    assert lines == [
+        {"line": "new before"},
+        {"line": "new after", "overview": "b/2.md"},
+        {"line": "settings preview", "overview": "b/2.md"},
+        {"line": "new gone"},  # its line went from the overview: the cursor is on none
+    ]
 
 
 def test_the_key_tree_goes_down_by_keys_and_sends_the_command_picked(env):
@@ -612,7 +789,7 @@ def test_the_strip_logs_what_it_does_but_not_your_text(env):
     run_panel(env, script, log)
     text = log.path.read_text()
     # Claude doesn't run in tests, so the tip the panel asks for doesn't come.
-    events = [e for e in map(json.loads, text.splitlines()) if e["event"] != "problem"]
+    events = [e for e in map(json.loads, text.splitlines()) if e["event"] not in ("problem", *TRACE, *SNAPSHOTS)]
     assert {e["app"] for e in events} == {"demo"}
     assert [{k: v for k, v in e.items() if k not in ("time", "app")} for e in events] == [
         {"event": "hello"},
@@ -635,6 +812,78 @@ def test_the_strip_logs_what_it_does_but_not_your_text(env):
     assert {e["event"] for e in events} <= set(EVENTS)
 
 
+def test_an_open_asked_for_while_the_panel_is_open_is_recorded(env):
+    # The panel opens at start, so most opens come while it's open (work/057,
+    # known-issues opens-unrecorded-with-panel-open).
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [(",", "settings", "app.settings")])
+        demo.hello["commands"] = COMMANDS
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("settings.open", group="preview")
+        await until(lambda: type(panel.screen).__name__ == "PanelScreen" and panel.screen.query("Input"), "settings")
+        await pilot.pause()
+        demo.send("command.open")
+        await until(lambda: log.path.read_text().count('"command.open"') == 1, "the command line, panel open")
+        demo.send("settings.open", group="list")
+        demo.send("claude.open")
+        await until(lambda: '"claude.open"' in log.path.read_text(), "Claude's line, panel open")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    opens = [(e["event"], e.get("group")) for e in events_of(log) if e["event"].endswith(".open")]
+    assert opens == [("settings.open", "preview"), ("command.open", None), ("settings.open", "list"), ("claude.open", None)]
+
+
+def test_the_settings_in_force_are_logged_at_hello_and_at_start(env):
+    # So the settings a session ran with can be read back (work/057).
+    log = EventLog(env.root / "events.jsonl")
+    (env.root / "demo").mkdir()
+    (env.root / "demo" / "settings.json").write_text('{"notes": {"sort": "Secret plans", "preview": false}}')
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [(",", "settings", "app.settings")])
+        task = asyncio.create_task(demo.run())
+        await until(lambda: log.path.exists() and '"settings", "app": "demo"' in log.path.read_text(), "the demo's settings")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    lines = [e for e in map(json.loads, log.path.read_text().splitlines()) if e["event"] in ("hello", "settings")]
+    assert [(e["event"], e["app"]) for e in lines] == [("settings", "hill"), ("hello", "demo"), ("settings", "demo")]
+    assert lines[2]["values"] == {"preview.notes.preview": False}  # the sort set by hand isn't a choice
+    assert {"hill.events", "hill.open_at_start"} <= set(lines[0]["values"])
+    assert "Secret" not in log.path.read_text()
+
+
+def test_a_setting_the_app_changes_itself_is_logged_by_app(env):
+    # palace's calendar, preview and frontmatter toggles write their own setting
+    # (hill app.py's set_pref); the log heard nothing of them (work/057).
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [(",", "settings", "app.settings")])
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("setting", group="preview", key=["notes", "preview"], value="~/Secret plans")  # not a choice
+        demo.send("setting", group="preview", key=["notes", "folder"], value=False)  # no such setting
+        demo.send("setting", group="list", key=["notes", "preview"], value=False)  # not in that group
+        demo.send("setting", group="preview", key=["notes", "preview"], value=0)  # 0 isn't False
+        demo.send("setting", group="list", key=["notes", "sort"], value="modified")
+        await until(lambda: log.path.read_text().count('"settings.changed"') == 1, "the change logged")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    changed = [{k: v for k, v in e.items() if k != "time"} for e in events_of(log) if e["event"] == "settings.changed"]
+    assert changed == [{"event": "settings.changed", "app": "demo", "group": "list", "key": ["notes", "sort"],
+                        "value": "modified", "by": "app"}]
+    assert "Secret" not in log.path.read_text()
+
+
 def test_the_event_log_turns_off_in_hills_settings(env):
     log = EventLog(env.root / "events.jsonl")
 
@@ -649,9 +898,144 @@ def test_the_event_log_turns_off_in_hills_settings(env):
         return labels
 
     assert "Event log" in run_panel(env, script, log)
-    events = [json.loads(line)["event"] for line in log.path.read_text().splitlines()]
+    events = [e["event"] for e in events_of(log)]
     assert [e for e in events if e != "problem"] == ["settings.open"]  # the tip asked for may come first
     assert json.loads((env.root / "hill" / "settings.json").read_text()) == {"open_at_start": False, "events": False}
+
+
+def test_the_log_says_when_you_were_away_from_the_window_and_for_how_long(env):
+    # tmux's client-focus-out and -in hooks set @hill-away, which the strip follows
+    # through its control client (work/057): window-wide, not a move between panes.
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")])
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        tmux.report("%subscription-changed", "hill-away", "$0", "-", "-", "-", ":")  # as it subscribes: unset
+        tmux.report("%subscription-changed", "hill-away", "$0", "-", "-", "-", ":", "0")  # not a return
+        tmux.report("%subscription-changed", "hill-away", "$0", "-", "-", "-", ":", "1")
+        tmux.report("%subscription-changed", "hill-away", "$0", "-", "-", "-", ":", "1")  # said again
+        await until(lambda: '"away"' in log.path.read_text(), "away")
+        await asyncio.sleep(1.2)
+        tmux.report("%subscription-changed", "hill-away", "$0", "-", "-", "-", ":", "0")
+        tmux.report("%subscription-changed", "other", "$0", "-", "-", "-", ":", "1")  # another subscription
+        await until(lambda: '"back"' in log.path.read_text(), "back")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    lines = [{k: v for k, v in e.items() if k != "time"}
+             for e in map(json.loads, log.path.read_text().splitlines()) if e["event"] in ("away", "back")]
+    assert [(e["event"], e["app"]) for e in lines] == [("away", None), ("back", None)]
+    away, back = lines
+    assert back["seconds"] == round((back["ms"] - away["ms"]) / 1000) >= 1
+
+
+def test_the_log_traces_each_move_of_the_focus_and_what_made_it(env):
+    # hill work/125: the focus jumps from Claude's pane after a selection;
+    # the trace says which pane got it, from which, and what moved it.
+    log = EventLog(env.root / "events with a space.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")])
+        demo.hello["pane"] = "%0"
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        named = [c for c in tmux.calls if "@hill-events" in c]
+        view = {"name": "preview", "argv": ["demo", "preview"]}
+        demo.send("panes", view=view, claude={"name": "Claude on hill", "argv": ["claude", "hill"]})
+        await until(lambda: panel.layout.row == ["%10", "%11"], "the side panes")
+        tmux.active = "%11"
+        tmux.report("%window-pane-changed", "@0", "%11")  # the mouse took it into Claude's pane
+        await until(lambda: panel.hub.focused == "%11", "Claude's pane focused")
+        demo.send("panes", view=view, claude={"name": "Claude on projects", "argv": ["claude", "projects"]})
+        await until(lambda: panel.layout.row == ["%10", "%12"], "the next item's Claude")
+        tmux.active = "%0"
+        tmux.report("%window-pane-changed", "@0", "%0")  # tmux gave the focus to the app
+        await until(lambda: panel.hub.focused == "%0", "the app focused")
+        panel.open_panel("hill")  # the strip takes the focus itself
+        await pilot.pause()
+        tmux.report("%window-pane-changed", "@0", "%1")  # the strip's own pane
+        await until(lambda: log.path.read_text().count('"focus"') == 3, "three moves")
+        (env.root / "hill").mkdir(exist_ok=True)
+        (env.root / "hill" / "settings.json").write_text(json.dumps({"events": False}))  # as the panel writes it
+        panel.hill_setting_changed(SimpleNamespace(id="hill"), hill_ops.panel.EVENT_LOG, False)
+        named.append(next(c for c in reversed(tmux.calls) if "@hill-events" in c))
+        demo.close()
+        await task
+        return named
+
+    named = run_panel(env, script, log)
+    assert named == [("set", "-g", "@hill-events", str(log.path)), ("set", "-gu", "@hill-events")]
+    trace = [json.loads(line) for line in log.path.read_text().splitlines()]
+    trace = [e for e in trace if e["event"] in TRACE]
+    assert all(isinstance(e.pop("ms"), int) and e.pop("time") and e.pop("app") is None for e in trace)
+    assert trace == [
+        {"event": "focus", "pane": "%11", "name": "Claude on hill", "left": "%0", "left_name": "demo", "left_shown": True},
+        {"event": "focus.hidden", "pane": "%11", "name": "Claude on hill", "how": "break"},
+        {"event": "focus", "pane": "%0", "name": "demo", "left": "%11", "left_name": "Claude on hill", "left_shown": False},
+        {"event": "focus.select", "pane": "%1", "name": "the strip", "why": "grow"},
+        {"event": "focus", "pane": "%1", "name": "the strip", "left": "%0", "left_name": "demo", "left_shown": True},
+    ]
+
+
+def test_the_strips_own_moves_of_the_focus_stamp_when_they_were_made(env):
+    # hill work/125: a move the preview handled 0.7 s late, made just before
+    # the panel took the focus, was newer than the last stamp and won. Each
+    # select-pane of the strip stamps @hill-mouse-at, so it can't.
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        before = int(1000 * time.monotonic())
+        await open_panel(demo, panel, pilot, tmux, "settings.open")  # grows, takes the focus
+        tmux.active = "%0"
+        panel.post_message(events.AppBlur())
+        await pilot.pause()
+        await pilot.hover("#body", offset=(5, 1))
+        await pilot.hover("#body", offset=(5, 4))  # into the panel: it takes the focus
+        await pilot.pause()
+        await pilot.press("escape")  # back to the app
+        await until(lambda: not isinstance(panel.screen, PanelScreen), "the strip's line")
+        demo.close()
+        await task
+        return before, int(1000 * time.monotonic()), tmux.stamps
+
+    before, after, stamps = run_panel(env, script)
+    assert [pane for pane, _ in stamps] == ["%1", "%1", "%0"]  # grow, the mouse, back
+    assert all(before <= stamp <= after for _, stamp in stamps)
+
+
+def test_a_move_the_panel_handles_late_takes_the_focus_only_if_none_newer_did(env, agent_log):
+    # hill work/125: the strip lags while it arranges panes; a move into the
+    # panel handled late took the focus from Claude's pane, stamped as new.
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux, "settings.open")
+        tmux.active = "%0"  # the mouse went on into the app
+        panel.post_message(events.AppBlur())
+        await pilot.pause()
+        await pilot.hover("#body", offset=(5, 0))  # rests here: the focus left from under it
+        tmux.calls.clear()
+        body = panel.screen.query_one("#body").region
+        x, y = body.x + 5, body.y + 3
+        late = events.MouseMove(None, x, y, 0, 0, 0, False, False, False, screen_x=x, screen_y=y)
+        late.time -= 5.0  # read from the terminal 5 s ago, handled only now
+        panel.post_message(late)
+        await pilot.pause()
+        demo.close()
+        await task
+        return [c for c in tmux.calls if "select-pane" in " ".join(c)], int(1000 * late.time)
+
+    asked, made = run_panel(env, script)
+    assert len(asked) == 1
+    call = asked[0]
+    # Only if no move made later took the focus (@hill-mouse-at), and stamped with its own time.
+    assert call[:3] == ("if", "-F", f"#{{e|<:#{{?@hill-mouse-at,#{{@hill-mouse-at}},0}},{made}}}")
+    assert call[3] == f"select-pane -t %1 ; set -g @hill-mouse-at {made}"
 
 
 def test_an_apps_error_is_logged_not_shown(env):
@@ -697,13 +1081,22 @@ def test_an_apps_keys_go_in_the_log_by_name_a_run_on_one_line(env, monkeypatch):
     assert [(e["app"], e["action"], e["by"], e["part"], e["times"]) for e in used] == [
         ("demo", "cursor_down", "key", "List", 3), ("demo", "map_here", "click", "Map", 1),
     ]
+    # The two refused leave a trace each: the field that failed, never its value (work/057).
+    dropped = [json.loads(line) for line in log.path.read_text().splitlines() if '"used.dropped"' in line]
+    assert [{k: v for k, v in e.items() if k != "time"} for e in dropped] == [
+        {"event": "used.dropped", "app": "demo", "field": "action", "times": 1},
+        {"event": "used.dropped", "app": "demo", "field": "part", "action": "zoom", "times": 1},
+    ]
+    assert "Secret" not in log.path.read_text() and "diary" not in log.path.read_text()
 
 
 CLAUDE_KEYS = [(",", "settings", "app.settings"), ("Alt-c", "Claude", "hill.claude")]
 
 
 def events_of(log):
-    return [json.loads(line) for line in log.path.read_text().splitlines()]
+    """The log's events, without the trace of the focus and the settings in
+    force (TRACE and SNAPSHOTS, each tested on its own)."""
+    return [e for e in map(json.loads, log.path.read_text().splitlines()) if e["event"] not in (*TRACE, *SNAPSHOTS)]
 
 
 def tip_label(panel):
@@ -1171,7 +1564,9 @@ def test_the_panel_stays_open_until_esc(env, agent_log):
         return seen
 
     assert run_panel(env, script, log) == [True, "PanelScreen", False, "Screen"]
-    assert [e["event"] for e in events_of(log)][:5] == ["hello", "claude.open", "close", "help.open", "close"]
+    # The opens asked for while the panel was open are recorded too (work/057).
+    assert [e["event"] for e in events_of(log)][:7] == [
+        "hello", "claude.open", "settings.open", "claude.open", "close", "help.open", "close"]
 
 
 def lit(panel):
@@ -1315,8 +1710,8 @@ def test_what_opens_over_the_panel_goes_back_to_it(env, agent_log):
                       ("select-pane", "-t", "%0")]
     assert said == [("you", "hi"), ("claude", "hi")]
     assert [e["event"] for e in events_of(log)][:8] == [
-        "hello", "claude.open", "claude.ask", "help.open", "close", "close", "bye",
-    ]
+        "hello", "claude.open", "claude.ask", "help.open", "close", "command.open", "close", "bye",
+    ]  # the command line on the open panel is recorded too (work/057)
 
 
 def test_the_panel_follows_the_app_on_the_strip(env, agent_log):
@@ -1420,7 +1815,7 @@ def test_an_app_runs_programs_beside_it_and_one_over_them(env):
         return heard
 
     assert run_panel(env, script, log) == [{"status": 0}]
-    events = [json.loads(line) for line in log.path.read_text().splitlines()]
+    events = events_of(log)
     assert [{k: v for k, v in e.items() if k not in ("time", "app")} for e in events if e["event"] != "hello"][:3] == [
         {"event": "panes", "view": "preview", "claude": "Claude"},
         {"event": "over", "name": "micro"},
@@ -1693,7 +2088,8 @@ def test_words_on_the_line_find_settings_and_commands_and_ret_takes_one(env, age
     assert seen[5] == ["you", "claude"]
     searched = [e for e in events_of(log) if e["event"] == "search"]
     assert [e["kind"] for e in searched] == ["setting", "command", "key"]
-    assert "sort" not in log.path.read_text().casefold().replace('"notes", "sort"', "")  # what's typed isn't kept
+    kept = "".join(line for line in log.path.read_text().splitlines(True) if '"event": "settings"' not in line)
+    assert "sort" not in kept.casefold().replace('"notes", "sort"', "")  # what's typed isn't kept; the setting's own name is
 
 
 def test_set_changes_a_setting_from_the_line(env):
@@ -1767,6 +2163,42 @@ def test_claude_files_a_work_item_in_a_project(env, agent_log, monkeypatch):
     assert {"event": "work.filed", "project": "demo"} in [{k: e.get(k) for k in ("event", "project")} for e in events_of(log)]
     assert "Dark map" not in log.path.read_text()
     assert "Open work items of demo" in "\n".join(prompts(agent_log))
+
+
+def test_an_offer_ret_cant_take_says_why_and_the_raw_reply_is_kept(env, agent_log, monkeypatch, tmp_path):
+    # work/042: offers were dropped with nothing said, and no reply was kept to see why.
+    state = tmp_path / "state"
+    monkeypatch.setenv("HILL_STATE_HOME", str(state))
+    draft = {"project": "elsewhere", "title": "Dark map", "goal": "The map follows the theme."}
+    reply = "demo can't yet.\n" + json.dumps({"work": draft}) + "\nRet files it in elsewhere."
+    monkeypatch.setenv("FAKE_ANSWER", reply)
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("a dark map please"), "enter")
+        await until(lambda: panel.talk.said and panel.talk.said[-1].who == "hill", "why it's dropped")
+        await pilot.pause()
+        said = [(s.who, s.text) for s in panel.talk.said]
+        offered = keys_shown(panel)[0]
+        demo.close()
+        await task
+        return said, offered
+
+    said, offered = run_panel(env, script, log)
+    assert said[1:] == [
+        ("claude", "demo can't yet.\nRet files it in elsewhere."),
+        ("hill", "Claude offered something Ret can't take: no project elsewhere to file in"),
+    ]
+    assert offered[1] != "file a elsewhere work item: Dark map"
+    assert {"event": "offer.dropped", "kind": "work"} in [{k: e.get(k) for k in ("event", "kind")} for e in events_of(log)]
+    assert "Dark map" not in log.path.read_text()
+    rows = [json.loads(line) for line in (state / "claude-replies.jsonl").read_text().splitlines()]
+    assert [(r["app"], r["kind"], r["question"], r["reply"]) for r in rows][-1] == ("demo", "question", "a dark map please", reply)
+    assert {r["kind"] for r in rows} == {"tip", "question"}  # the tip the panel asked for on opening too
 
 
 def test_file_and_work_on_it_hands_the_item_over_to_the_apps_work_command(env, agent_log, monkeypatch):
@@ -1944,6 +2376,41 @@ def test_close_with_nothing_to_file_ends_on_claudes_answer(env, agent_log):
     assert [p.split("\n")[0] for p in prompts(agent_log)].count("Closing.") == 1
 
 
+def test_close_whose_offer_is_dropped_says_why_and_doesnt_end(env, agent_log, monkeypatch, tmp_path):
+    # work/042: a closing answer whose offer Ret can't take must say why, not end the conversation unfiled.
+    state = tmp_path / "state"
+    monkeypatch.setenv("HILL_STATE_HOME", str(state))
+    draft = {"project": "elsewhere", "title": "Dark map", "goal": "The map follows the theme."}
+    monkeypatch.setenv("FAKE_CLOSE", "The dark map isn't filed.\n" + json.dumps({"work": draft}))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("where is the theme"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")
+        await until(lambda: panel.talk.said[-1].who == "hill", "why it's dropped")
+        await pilot.pause()
+        said = [(s.who, s.text) for s in panel.talk.said[-2:]]
+        closed = ended(panel)
+        demo.close()
+        await task
+        return said, closed
+
+    said, closed = run_panel(env, script, log)
+    assert not closed
+    assert said == [
+        ("claude", "The dark map isn't filed."),
+        ("hill", "Claude offered something Ret can't take: no project elsewhere to file in"),
+    ]
+    assert {"event": "offer.dropped", "kind": "work"} in [{k: e.get(k) for k in ("event", "kind")} for e in events_of(log)]
+    rows = [json.loads(line) for line in (state / "claude-replies.jsonl").read_text().splitlines()]
+    assert rows[-1]["kind"] == "closing"
+
+
 def test_close_with_an_offer_not_taken_says_so_without_asking_claude(env, agent_log, monkeypatch):
     # Live, 2026-10-27: Claude said "I'll file a test item", the offer wasn't taken, and :close ended it unfiled.
     work = env.root / "demo-work"
@@ -2059,3 +2526,394 @@ def test_a_minute_that_turns_after_the_strip_has_gone_does_nothing(env):
         return len(panel._timers) - timers
 
     assert run_panel(env, script) == 0  # and no new tick either
+
+
+def test_claude_makes_a_project_then_files_the_item_in_it(env, agent_log, monkeypatch, tmp_path):
+    # Live, 2026-10-31: pc-toy had a work folder and no repo, so the strip couldn't file in it.
+    import subprocess
+
+    from test_work import NEW_ITEM, NEW_PROJECT
+
+    for name in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{name}_NAME", "Test")
+        monkeypatch.setenv(f"GIT_{name}_EMAIL", "test@example.org")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    root = tmp_path / "projects"
+    (root / "toy" / "work").mkdir(parents=True)
+    for script, text in (("new-item", NEW_ITEM), ("new-project", NEW_PROJECT)):
+        (root / script).write_text(text.format(python=sys.executable))
+        (root / script).chmod(0o755)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(tmp_path / "made")], check=True)
+    monkeypatch.setenv("NEW_PROJECT_ORIGIN", str(tmp_path / "made"))
+    item = {"title": "First thing", "goal": "Try PConfig with hPCN."}
+    offer = {"project": {"name": "toy", "what": "a small test", "where": "both", "work": item}}
+    monkeypatch.setenv("FAKE_ANSWER", "toy isn't a project yet.\n" + json.dumps(offer))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("file a first thing in toy"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        offered = [keys_shown(panel)[0]]
+        await pilot.press(*typed(":close"), "enter")  # not made yet: :close says so first
+        await pilot.pause()
+        nagged = panel.talk.said[-1].text
+        await pilot.press("enter")
+        await until(lambda: panel.talk.said[-1].who == "hill" and not panel.talk.said[-1].waiting, "made")
+        await pilot.pause()
+        made = panel.talk.said[-1].text
+        offered.append(keys_shown(panel)[0])
+        await pilot.press("enter")
+        await until(lambda: panel.talk.said[-1].text.startswith(("Filed", "Not filed")), "filed")
+        filed = panel.talk.said[-1].text
+        demo.close()
+        await task
+        return offered, nagged, made, filed
+
+    offered, nagged, made, filed = run_panel(env, script, log)
+    assert offered == [("Ret", "make toy a project of ~/projects, then file in it: First thing"),
+                       ("Ret", "file a toy work item: First thing")]
+    assert nagged == "Not made yet: Ret makes toy a project; :close again leaves it"
+    assert made == f"Made toy a project of ~/projects: {root / 'toy'}, pushed"
+    assert filed.startswith("Filed toy 001, First thing:") and filed.endswith("pushed")
+    assert (root / "made.log").read_text() == "toy|a small test|both\n"
+    events = [{k: e.get(k) for k in ("event", "project")} for e in events_of(log)]
+    assert {"event": "project.made", "project": "toy"} in events and {"event": "work.filed", "project": "toy"} in events
+    assert "isn't a project yet" in "\n".join(prompts(agent_log))
+
+
+def test_a_project_made_after_the_conversation_ended_says_its_item_isnt_filed(env, agent_log, monkeypatch, tmp_path):
+    import time
+
+    from hill_ops.work import Made
+
+    root = tmp_path / "projects"
+    root.mkdir()
+    for script in ("new-item", "new-project"):
+        (root / script).write_text("#!/bin/sh\n")
+
+    def slow(name, what, where):  # new-project making a GitHub repo and pushing
+        time.sleep(1.5)
+        (root / name / "work").mkdir(parents=True)
+        (root / name / ".git").mkdir()
+        return Made(root / name, "pushed")
+
+    monkeypatch.setattr(hill_ops.panel, "make_project", slow)
+    offer = {"project": {"name": "toy", "what": "a small test", "work": {"title": "First thing", "goal": "Try it."}}}
+    monkeypatch.setenv("FAKE_ANSWER", "toy doesn't exist.\n" + json.dumps(offer))
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press(*typed("file a first thing in toy"), "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.press(*typed(":close"), "enter")  # the nag
+        await pilot.press("enter", *typed(":close"), "enter")  # made, and closed while it's made
+        await until(lambda: ended(panel), "closed")
+        await until(lambda: panel.talk.said[-1].text.startswith("Made toy"), "the making said")
+        said, last = panel.talk.said[-1].text, panel.talk.last
+        demo.close()
+        await task
+        return said, last
+
+    said, last = run_panel(env, script)
+    assert said.endswith("pushed; First thing isn't filed: the conversation ended") and last is None
+
+
+async def mouse(panel, pilot, selector, start, end=None, y=0):
+    """A press at `start` released at `end` (a click if the same), as the
+    terminal sends it, through the app: Pilot's own mouse_up skips the app."""
+    widget = panel.screen.query_one(selector)
+    end = start if end is None else end
+    for event, x in ((events.MouseDown, start), (events.MouseMove, end), (events.MouseUp, end)):
+        panel.post_message(event(**_get_mouse_message_arguments(widget, (x, y), button=1)))
+        await pilot.pause()
+
+
+def test_a_click_on_claudes_side_puts_the_focus_on_its_line(env, agent_log, monkeypatch):
+    # hill-ops work/039: after a pick in the overview, the settings have the focus.
+    monkeypatch.setenv("FAKE_ANSWER", "\n".join(f"line {i}" for i in range(12)))
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]},
+                  claude={"name": "Claude", "argv": ["demo", "claude"]})
+        await until(lambda: panel.layout.row == ["%10", "%11"], "the side panes")
+        tmux.widths["%11"] = 42
+        await open_panel(demo, panel, pilot, tmux, "settings.open")
+        screen = panel.screen
+        line = screen.query_one("Input")
+        screen.focus_line()
+        await pilot.press("h", "i", "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        seen = {}
+
+        async def after_a_pick(selector, start, end=None, y=0):
+            screen.focus_settings()  # as a pick in the overview leaves it
+            await pilot.pause()
+            await mouse(panel, pilot, selector, start, end, y)
+            return screen.focused is line
+
+        for layout in ("under", "beside"):
+            if layout == "beside":
+                await pilot.resize_terminal(140, 10)
+                await until(lambda: screen.is_beside, "beside")
+                await pilot.pause()
+            for selector in ("#talk", "#tip", "#prompt", "#side"):
+                seen[layout, selector] = await after_a_pick(selector, 1)
+            talk = screen.query_one("#talk")
+            seen[layout, "drag in the talk"] = await after_a_pick("#talk", 2, 7)
+            seen[layout, "copied"] = panel._clipboard
+            bar = talk.vertical_scrollbar.region.x - talk.region.x
+            seen[layout, "scrollbar"] = (talk.show_vertical_scrollbar, await after_a_pick("#talk", bar, y=1))
+        screen.focus_line()
+        await pilot.pause()
+        keys = screen.query_one("#settings-keys", Keyline)
+        await mouse(panel, pilot, "#settings-keys", x_of(keys, "↑"))
+        seen["↑ settings"] = screen.focused
+        demo.close()
+        await task
+        return seen
+
+    seen = run_panel(env, script)
+    for layout in ("under", "beside"):
+        for selector in ("#talk", "#tip", "#prompt", "#side"):
+            assert seen[layout, selector], (layout, selector)
+        assert not seen[layout, "drag in the talk"]  # selecting leaves the focus where it was
+        assert seen[layout, "copied"]  # and copies
+        assert seen[layout, "scrollbar"] == (True, False)  # a scroll too
+    assert seen["↑ settings"] is None
+
+
+def test_claudes_answer_selected_with_the_mouse_goes_to_the_clipboard(env, agent_log, monkeypatch):
+    monkeypatch.setenv("FAKE_ANSWER", "g shows the map from the selected note.")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press("h", "i", "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        # From your question's text to the end of the answer's line.
+        await pilot.mouse_down("#talk", offset=(3, 0))
+        await pilot.hover("#talk", offset=(60, 1))
+        await pilot.mouse_up("#talk", offset=(60, 1))
+        await pilot.pause()
+        demo.close()
+        await task
+        return panel._clipboard
+
+    assert run_panel(env, script) == "hi\ng shows the map from the selected note."  # the words, not the marks
+
+
+def test_alt_w_copies_the_whole_conversation_even_what_has_scrolled_off(env, agent_log, monkeypatch):
+    monkeypatch.setenv("FAKE_ANSWER", "\n".join(f"line {i}" for i in range(12)))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press("h", "i", "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        keys = keys_shown(panel)
+        await pilot.press("alt+w")
+        await pilot.pause()
+        said = [(s.who, s.text) for s in panel.talk.said]
+        demo.close()
+        await task
+        return keys, panel._clipboard, said
+
+    keys, copied, said = run_panel(env, script, log)
+    assert ("Alt-w", "copy") in keys
+    assert copied == "› hi\n✦ line 0\n" + "\n".join(f"  line {i}" for i in range(1, 12))
+    assert said[-1] == ("hill", "copied the conversation")
+    assert "claude.copy" in [e["event"] for e in events_of(log)]
+    assert "line 3" not in log.path.read_text()  # the log keeps no text
+
+
+def x_of(keyline, key):
+    """The first column of the hint whose key is `key`."""
+    return next(x for x in range(keyline.size.width) if (k := keyline.key_at(x)) is not None and k.key == key)
+
+
+def test_an_offer_is_taken_by_a_click_not_a_drag_and_the_log_says_how(env, agent_log, monkeypatch):
+    monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
+    monkeypatch.setenv("FAKE_TIP", json.dumps(
+        {"tip": "You turn the preview off: keep it off?", "setting": {"group": "preview", "key": ["notes", "preview"], "value": False}}
+    ))
+    log = EventLog(env.root / "events.jsonl")
+
+    async def drag(panel, pilot, selector, start, end):
+        """A drag as the terminal sends it, through the app: Pilot's own
+        mouse_up skips the app, which makes a click of a press and a release."""
+        widget = panel.screen.query_one(selector)
+        for event, x in ((events.MouseDown, start), (events.MouseMove, end), (events.MouseUp, end)):
+            panel.post_message(event(**_get_mouse_message_arguments(widget, (x, 0), button=1)))
+            await pilot.pause()
+
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        demo.on("settings.changed", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: tip_label(panel) is not None, "the tip")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.pause()
+        tip, keys = panel.screen.query_one("#tip", Keyline), panel.screen.query_one("#settings-keys", Keyline)
+        await drag(panel, pilot, "#tip", 2, x_of(tip, "✓"))  # selecting the tip, ending on its offer
+        await drag(panel, pilot, "#settings-keys", 0, x_of(keys, "Ret"))
+        await pilot.pause()
+        dragged = list(heard), keys_shown(panel)[0]
+        await pilot.click("#settings-keys", offset=(x_of(keys, "Ret"), 0))
+        await until(lambda: heard, "the setting changed")
+        demo.close()
+        await task
+        return dragged
+
+    dragged = run_panel(env, script, log)
+    assert dragged == ([], ("Ret", "set Preview → Preview to off"))  # nothing taken
+    assert [e.get("by") for e in events_of(log) if e["event"] == "claude.take"] == ["keys"]
+
+
+def test_ret_and_the_tips_offer_say_how_they_took_it(env, agent_log, monkeypatch):
+    monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
+    monkeypatch.setenv("FAKE_TIP", '{"tip": "The preview has its settings", "command": "settings preview"}')
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        demo.hello["commands"] = COMMANDS
+        demo.on("command", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: tip_label(panel) is not None, "the tip")
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press("enter")
+        await until(lambda: len(heard) == 1, "taken by Ret")
+        await pilot.press("alt+c")
+        await until(lambda: len(prompts(agent_log)) == 2 and not panel.asking, "another tip")
+        await pilot.click("#tip", offset=(x_of(panel.screen.query_one("#tip", Keyline), "✓"), 0))
+        await until(lambda: len(heard) == 2, "taken by its ✓")
+        demo.close()
+        await task
+
+    run_panel(env, script, log)
+    assert [e.get("by") for e in events_of(log) if e["event"] == "claude.take"] == ["key", "tip"]
+
+
+def test_a_narrow_window_shows_one_pane_at_a_time_with_tabs_on_the_strip(env):
+    # work/047: on a phone's window, tabs on the strip's line move between the panes.
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")])
+        demo.hello["tabs"] = {"app": "Notes", "view": "Preview"}
+        heard = []
+        demo.on("layout.mode", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        tmux.window_width = 45
+        panel.apply_layout()
+        demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]},
+                  claude={"name": "Claude on hill 127-android-one-pane-tabs", "argv": ["demo", "claude"]})
+        await until(lambda: panel.layout.side.get("claude") is not None, "the side panes")
+        await pilot.resize_terminal(45, 1)  # a phone's line
+        await pilot.pause()
+        drawn = panel.query_one("#strip", Keyline).render().plain
+        assert "Notes" in drawn and "Preview" in drawn and "Claude" in drawn  # all three fit
+
+        def tabs():
+            return [(k.key, k.label) for k in panel.query_one("#strip", Keyline).keys][:3]
+
+        seen = [tabs()]
+        demo.send("tab.mark", tab="claude", mark="●")
+        demo.send("tab.select", tab="view")
+        await until(lambda: panel.layout.one == "%10", "the preview's tab")
+        assert ("swap-pane", "-d", "-s", "%10", "-t", "%0") in tmux.calls  # in the app's place
+        assert tmux.active == "%10"  # with the focus
+        seen.append(tabs())
+        await pilot.click("#strip", offset=(len(" Notes   Preview   ") + 2, 0))  # a tap on Claude's tab
+        await until(lambda: panel.layout.one == "%11", "Claude's tab")
+        panel.prefs.set(("layout", "one_below"), "off", "100")
+        panel.hill_setting_changed(SimpleNamespace(id="layout"), ONE_PANE, "off")  # as the panel's setting does
+        assert panel.layout.one is None  # side by side, however narrow
+        panel.prefs.set(("layout", "one_below"), "100", "100")
+        panel.hill_setting_changed(SimpleNamespace(id="layout"), ONE_PANE, "100")
+        assert panel.layout.one is not None
+        tmux.window_width = 200
+        tmux.report("%layout-change", "@0", "abcd,200x30,0,0,0", "abcd,200x30,0,0,0", "*")
+        await until(lambda: panel.layout.one is None, "side by side again")
+        await until(lambda: heard and heard[-1] == {"mode": "columns"}, "told")
+        demo.close()
+        await task
+        return seen, heard
+
+    seen, heard = run_panel(env, script)
+    assert seen == [
+        [("Notes", ""), ("", "Preview"), ("", "Claude")],
+        [("", "Notes"), ("Preview", ""), ("", "Claude ●")],
+    ]
+    assert heard[0] == {"mode": "columns"}  # at hello
+    assert {"mode": "one", "tab": "app"} in heard and {"mode": "one", "tab": "view"} in heard
+    assert {"mode": "one", "tab": "claude"} in heard
+
+
+def test_on_a_narrow_window_the_overview_is_a_tab_and_opens_on_the_lower_half(env):
+    # work/047: on a phone the panel's few rows hid the Overview, and Esc lost it;
+    # then all but 4 rows hid the app, and Pierre asked for the lower half (2026-11-16).
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, [("q", "quit", "app.quit")])
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        tmux.window_width = 45
+        panel.apply_layout()
+        demo.send("overview", title="Overview", where="work items", verb="select", lines=[{"id": "a/1.md", "text": "first"}])
+        demo.send("panes", view={"name": "preview", "argv": ["demo", "preview"]}, claude=None)
+        await until(lambda: panel.layout.side.get("view") is not None and panel.hub.active.overview, "panes, overview")
+        await pilot.pause()
+        tabs = [(k.key, k.label) for k in panel.query_one("#strip", Keyline).keys][:3]
+        tmux.calls.clear()
+        demo.send("tab.select", tab="overview")
+        await until(lambda: isinstance(panel.screen, PanelScreen), "the panel")
+        await pilot.pause()
+        group = panel.screen.group.id
+        grown = [c for c in tmux.calls if c[:3] == ("resize-pane", "-t", "%1")]
+        demo.close()
+        await task
+        return tabs, group, grown
+
+    tabs, group, grown = run_panel(env, script)
+    assert tabs == [("demo", ""), ("", "Overview"), ("", "preview")]
+    assert group == "demo:overview"
+    assert grown and grown[-1] == ("resize-pane", "-t", "%1", "-y", "15")  # the lower half of the window's 30 rows
+
+
+def test_one_pane_at_a_time_the_panel_doesnt_open_at_start(env):
+    # Decided 2026-11-15 (Pierre): it covers the tabs, and nearly all of a phone's rows.
+    (env.root / "hill" / "settings.json").write_text("{}")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await asyncio.sleep(0.3)
+        panel.open_at_start()  # as the timer does
+        await pilot.pause()
+        demo.close()
+        await task
+        return panel.panel(), [c for c in tmux.calls if c[:3] == ("resize-pane", "-t", "%1") and c[-1] != "1"]
+
+    assert run_panel(env, script, window_width=45) == (None, [])
+

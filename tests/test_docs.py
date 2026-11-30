@@ -1,5 +1,5 @@
-"""hill-ops's design docs are its READMEs: README.md says what hill-ops does, and each
-package's README what it offers. These tests fail when something new isn't in
+"""hill-ops's design docs are its READMEs: README.md, and the files in docs/ it
+links, say what hill-ops does, and each package's README what it offers. These tests fail when something new isn't in
 them yet. They only check names, so a change to what something does still
 needs its README changed by hand; see CLAUDE.md."""
 
@@ -54,15 +54,15 @@ def test_every_command_is_in_the_readme():
     assert commands and [c for c in commands if c not in readme] == []
 
 
-def test_every_message_is_in_the_readme():
+def test_every_message_is_in_the_docs():
     from hill_ops.hub import REPLIES, REPORTS, REQUESTS
 
-    channel = (Path(__file__).parents[1] / "README.md").read_text().split("\n## The channel\n")[1].split("\n## ")[0]
+    channel = (Path(__file__).parents[1] / "docs" / "channel.md").read_text()
     assert [m for m in ("hello", *REQUESTS, *REPORTS, *REPLIES) if f"`{m} {{" not in channel] == []
 
 
-def test_every_event_is_in_the_readme():
+def test_every_event_is_in_the_docs():
     from hill_ops.events import EVENTS
 
-    log = (Path(__file__).parents[1] / "README.md").read_text().split("\n## The event log\n")[1].split("\n## ")[0]
+    log = (Path(__file__).parents[1] / "docs" / "event-log.md").read_text()
     assert [e for e in EVENTS if f"`{e}`" not in log] == []

@@ -22,13 +22,20 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from typing import Any
 
-__all__ = ["SOCKET", "Client", "Hover", "connect", "copy", "line", "take_focus"]
+__all__ = ["RELAYED", "SOCKET", "Client", "Hover", "connect", "copy", "line", "take_focus"]
 
 SOCKET = "HILL_SOCKET"
 """The environment variable holding the channel's path, set for every
 program started inside hill-ops."""
+
+RELAYED = "HILL_RELAYED"
+"""The environment variable hill-ops's relay sets for the program it runs,
+to `$TMUX` and `$TMUX_PANE`: the relay asks for the focus as it reads each
+mouse move, so `Hover.take_focus` doesn't ask again there (hill work/125).
+Inherited by a program in another pane or another tmux, it doesn't match."""
 
 
 def take_focus(pane: str | None = None, when: float | None = None) -> bool:
@@ -40,13 +47,20 @@ def take_focus(pane: str | None = None, when: float | None = None) -> bool:
     of the mouse move it's for, now unless given: not if a move made later
     took the focus elsewhere, since the mouse has left by then, so a move
     handled late, behind a busy program, never takes it back. Whether
-    `pane` has the focus now; False outside tmux."""
+    `pane` has the focus now; False outside tmux.
+
+    Each call adds a `focus.take` line to hill-ops's event log while the
+    log is on (the strip names it in the tmux option @hill-events): the
+    pane, its size, whether `when` was given, the move's age and what came
+    of it (and, from `Hover`, where the mouse was), so a jump of the focus
+    can be traced to who asked."""
     return _take(pane, when)[0]
 
 
-def _take(pane: str | None, when: float | None) -> tuple[bool, bool]:
+def _take(pane: str | None, when: float | None, at: tuple[int, int] | None = None) -> tuple[bool, bool]:
     """take_focus(): whether `pane` has the focus now, and whether a move
-    made later than `when` took it elsewhere."""
+    made later than `when` took it elsewhere. `at` is where the mouse was
+    in the pane, for the trace."""
     pane = pane or os.environ.get("TMUX_PANE")
     if not pane or not os.environ.get("TMUX"):
         return False, False
@@ -55,21 +69,49 @@ def _take(pane: str | None, when: float | None) -> tuple[bool, bool]:
     # strip's, @hill-keep 0 while the strip lets the focus go, and
     # @hill-mouse-at when the move that took the focus last was made (ms,
     # time.monotonic(), the same clock for every program on the machine).
+    # @hill-events, last as a path can hold spaces, is the event log's;
+    # the line before is `pane`'s size, for the trace.
     last = "#{?@hill-mouse-at,#{@hill-mouse-at},0}"
     try:
         done = subprocess.run(
             ["tmux", "if", "-F", "-t", ":",
              f"#{{&&:#{{e|<:{last},{made}}},#{{||:#{{!=:#{{pane_id}},#{{@hill-strip}}}},#{{==:#{{@hill-keep}},0}}}}}}",
              f"select-pane -t {pane} ; set -g @hill-mouse-at {made}",
-             ";", "display", "-p", "-t", ":", f"#{{pane_id}} {last}"],
+             ";", "display", "-p", "-t", pane, "#{pane_width} #{pane_height}",
+             ";", "display", "-p", "-t", ":", f"#{{pane_id}} {last} #{{@hill-events}}"],
             capture_output=True, text=True, timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
         return False, False
-    active, _, at = done.stdout.strip().partition(" ")
-    if active == pane:
-        return True, False
-    return False, at.isdigit() and int(at) >= made
+    size, _, state = done.stdout.rstrip("\n").rpartition("\n")
+    active, last_at, log = (state.split(" ", 2) + ["", ""])[:3]
+    taken = active == pane
+    beaten = not taken and last_at.isdigit() and int(last_at) >= made
+    if log:
+        cols, _, rows = size.partition(" ")
+        _trace(log, {
+            "pane": pane, "cols": int(cols) if cols.isdigit() else None, "rows": int(rows) if rows.isdigit() else None,
+            **({"x": at[0], "y": at[1]} if at is not None else {}),
+            "given": when is not None, "result": "granted" if taken else "beaten" if beaten else "refused",
+        }, made)
+    return taken, beaten
+
+
+def _trace(log: str, fields: dict[str, Any], made: int) -> None:
+    """A `focus.take` line in the event log at `log`, with `fields`, the
+    time and the move's age: never a new file, so nothing is written once
+    the log is off or gone."""
+    now = int(1000 * time.monotonic())
+    entry = {
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"), "event": "focus.take", "app": None,
+        **fields, "ms": now, "age": now - made,
+    }
+    try:
+        fd = os.open(log, os.O_WRONLY | os.O_APPEND)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
 
 
 def copy(text: str) -> bool:
@@ -158,15 +200,29 @@ class Hover:
         """Take hill-ops's focus for the pane this program runs in, for the
         move made at `when` (see `take_focus`); hill-ops says no while its
         strip keeps the focus, and isn't asked again for a moment. A no for
-        a move handled late doesn't wait: the next may be newer."""
+        a move handled late doesn't wait: the next may be newer.
+
+        Behind hill-ops's relay (`RELAYED`) it doesn't ask, and says no: the
+        relay asked as it read the move, and an ask stamped once the program
+        got to it, later while it's busy, could beat a move made after it
+        into another pane, and take the focus back from there."""
+        if _relayed():
+            self.beaten = False
+            return False
         if time.monotonic() - self.refused < self.RETRY:
             return False
-        taken, self.beaten = _take(None, when)
+        taken, self.beaten = _take(None, when, self.seen)
         if taken:
             return True
         if not self.beaten:
             self.refused = time.monotonic()
         return False
+
+
+def _relayed() -> bool:
+    """Whether this program runs behind hill-ops's relay, in this pane."""
+    tmux, pane = os.environ.get("TMUX"), os.environ.get("TMUX_PANE")
+    return bool(tmux and pane) and os.environ.get(RELAYED) == f"{tmux} {pane}"
 
 
 def line(method: str, **params: Any) -> bytes:
@@ -212,6 +268,8 @@ class Client:
         help: Iterable[tuple] = (),
         docs: str | None = None,
         tree: Iterable[tuple] = (),
+        version: str | None = None,
+        tabs: dict[str, str] | None = None,
     ) -> None:
         self.path = path
         self.hello = {
@@ -224,7 +282,12 @@ class Client:
             "tree": _tree(tree),
             "pane": os.environ.get("TMUX_PANE"),
         }
+        if version:
+            self.hello["version"] = version
+        if tabs:
+            self.hello["tabs"] = dict(tabs)
         self.handlers: dict[str, Callable[[dict], Any]] = {}
+        self.hello_handlers: list[Callable[[], Any]] = []
         self._writer: asyncio.StreamWriter | None = None
         self._waiting: list[bytes] = []
         self._closed = False
@@ -239,10 +302,12 @@ class Client:
         help: Iterable[tuple] = (),
         docs: str | None = None,
         tree: Iterable[tuple] = (),
+        version: str | None = None,
+        tabs: dict[str, str] | None = None,
     ) -> Client | None:
         """A client for the channel in $HILL_SOCKET, or None outside hill."""
         path = os.environ.get(SOCKET)
-        return cls(path, app, profile, keys, commands, help, docs, tree) if path else None
+        return cls(path, app, profile, keys, commands, help, docs, tree, version, tabs) if path else None
 
     @property
     def connected(self) -> bool:
@@ -251,6 +316,13 @@ class Client:
     def on(self, method: str, handler: Callable[[dict], Any]) -> None:
         """Call `handler(params)` for each `method` message from hill-ops."""
         self.handlers[method] = handler
+
+    def on_hello(self, handler: Callable[[], Any]) -> None:
+        """Call `handler()` each time the client says hello: once connected,
+        and again after each reconnect. hill-ops starts a fresh peer at each
+        hello, so this is where an app sends again what that peer should hold
+        (palace's overview). What waited is sent first; a handler may be async."""
+        self.hello_handlers.append(handler)
 
     def send(self, method: str, **params: Any) -> None:
         """Send a message now, or once connected. Never waits."""
@@ -262,7 +334,8 @@ class Client:
 
     async def run(self) -> None:
         """Stay connected until closed: say hello, pass on what hill-ops sends,
-        and reconnect when the connection drops."""
+        and reconnect when the connection drops; at each hello, call the
+        `on_hello` handlers."""
         delay = 0.05
         while not self._closed:
             try:
@@ -277,6 +350,10 @@ class Client:
             for message in self._waiting:
                 writer.write(message)
             self._waiting = []
+            for handler in self.hello_handlers:
+                result = handler()
+                if inspect.isawaitable(result):
+                    await result
             try:
                 while raw := await reader.readline():
                     await self._dispatch(raw)

@@ -14,7 +14,9 @@ from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.errors import NoWidget
+from textual.geometry import Offset
 from textual.screen import Screen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
@@ -274,6 +276,22 @@ class Talk:
         """What Ret on an empty line takes, in words, if anything."""
         return self.last.offer if self.last is not None else None
 
+    def text(self) -> str:
+        """What's been said, as Alt-w copies it: each part after its mark,
+        its further lines under its first."""
+        lines = []
+        for said in self.said:
+            first, *rest = said.text.split("\n")
+            lines += [f"{MARKS.get(said.who, ('', ''))[0]} {first}", *(f"  {line}" for line in rest)]
+        return "\n".join(lines)
+
+
+class _Mark(Static):
+    """The mark before a part of what's said: left out of a selection, so
+    what's copied is the words."""
+
+    ALLOW_SELECT = False
+
 
 class PanelScreen(SettingsScreen):
     """The strip's panel: the settings of every known app, with Claude beside
@@ -291,11 +309,13 @@ class PanelScreen(SettingsScreen):
     the tab row, when it's below them; ↑ from the first row goes to it when
     it's above, and there ←→ switch tab); beside them, → from a row's last
     tile, or in a Listing, goes to the line too, and ← at its start back;
-    PgUp PgDn scroll the answer; Esc closes.
+    PgUp PgDn scroll the answer; Alt-w copies all that's been said, and
+    the mouse selects from it; Esc closes.
 
     `talk` is shared with whoever fills it: call `show_talk()` or
     `show_tip()` once it has changed. `ask(text)` hears each question,
-    `take(answer)` each offer taken, and `run(line)` each command, without
+    `take(answer, by)` each offer taken, `by` Ret ("key"), a click on its
+    hint ("keys") or on the tip's offer ("tip"), and `run(line)` each command, without
     its ":". `commands` are the app's, [name, args, what it does, choices
     for its first argument (optional)]. `index` is what the line searches,
     and `go(found)` hears each match taken. `ask_first` opens with the focus
@@ -312,6 +332,9 @@ class PanelScreen(SettingsScreen):
     PanelScreen.-searching #talk { display: none; }
     PanelScreen.-searching #matches { display: block; }
     PanelScreen #line { background: $panel; }
+    PanelScreen #said, PanelScreen .said, PanelScreen .said > .words { height: auto; }
+    PanelScreen .said > .mark { width: 1; margin-right: 1; }
+    PanelScreen .said > .words { width: 1fr; }
     PanelScreen.-beside #talk, PanelScreen.-beside #matches { height: 1fr; }
     """ + LINE_CSS
     BINDINGS = [
@@ -330,7 +353,7 @@ class PanelScreen(SettingsScreen):
         talk: Talk,
         app: str,
         ask: Callable[[str], None],
-        take: Callable[[Answer | None], None],
+        take: Callable[[Answer | None, str], None],
         start: str | None = None,
         ask_first: bool = False,
         commands: list[list] | None = None,
@@ -365,9 +388,10 @@ class PanelScreen(SettingsScreen):
         takes the focus with the panel (focus_returned)."""
 
     def compose_under(self) -> ComposeResult:
-        # A click there to scroll leaves the focus where it was.
+        # Never focused itself: a click there gives the line the focus
+        # (on_mouse_up), and its scrollbar leaves it where it was.
         with VerticalScroll(id="talk", classes="-empty", can_focus=False):
-            yield Static(id="said")
+            yield Vertical(id="said")
         matches = OptionList(id="matches", classes="-empty")
         matches.can_focus = False  # the line keeps the focus; ↑↓ and Tab pick
         yield matches
@@ -451,6 +475,27 @@ class PanelScreen(SettingsScreen):
         elif not self.settings_chosen:
             self.focus_line()
 
+    _pressed_at: Offset | None = None
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        self._pressed_at = event.screen_offset
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        """A click on Claude's side, such as after a pick in the overview,
+        gives the line the focus, so you can type a question at once. A drag
+        there selects text and a press on a scrollbar scrolls: the focus
+        stays where it was."""
+        pressed, self._pressed_at = self._pressed_at, None
+        if pressed != event.screen_offset or self.focused is not None:
+            return
+        try:
+            widget, _ = self.get_widget_at(*event.screen_offset)
+        except NoWidget:
+            return
+        side = self.query_one("#side")
+        if not widget.has_class("-textual-system") and (widget is side or side in widget.ancestors):
+            self.focus_line()
+
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         # Typing a command, or with matches shown, the line takes ↑ and Tab itself.
         if action in ("up", "next_group") and (self.commanding or self.found) and self.focused is not None:
@@ -473,10 +518,10 @@ class PanelScreen(SettingsScreen):
         if direction in ("down", "right"):
             self.focus_line()
 
-    def item_clicked(self, index: int) -> None:
+    def item_clicked(self, index: int, id: str | None = None) -> None:
         self.settings_chosen = True
         self.set_focus(None)
-        super().item_clicked(index)
+        super().item_clicked(index, id)
 
     def panel_keys(self) -> list[Key]:
         """The settings' keys while they have the focus; the line's while it
@@ -491,9 +536,9 @@ class PanelScreen(SettingsScreen):
             return [Key("Ret", take, "enter"), Key("↑↓ Tab", "pick"), Key("Esc", "close", "close")]
         typed = bool(self.query_one(Input).value.strip())
         offer = None if typed else self.talk.offer()
-        keys = [Key("Ret", offer or "ask", "enter"), Key("↑", "settings", "up"), Key("Alt-c", "tip", "app.claude"),
+        keys = [Key("Ret", offer or "ask", "enter('keys')"), Key("↑", "settings", "up"), Key("Alt-c", "tip", "app.claude"),
                 Key("Esc", "close", "close")]
-        return [*keys, Key("PgUp PgDn", "scroll", "page(1)")] if self.talk.said else keys
+        return [*keys, Key("PgUp PgDn", "scroll", "page(1)"), Key("Alt-w", "copy", "app.copy_talk")] if self.talk.said else keys
 
     # -- Claude --
 
@@ -605,16 +650,25 @@ class PanelScreen(SettingsScreen):
             return  # not composed yet: it shows them once mounted
         talk = self.query_one("#talk", VerticalScroll)
         talk.set_class(not self.talk.said, "-empty")
-        table = Table.grid(padding=(0, 1))
-        table.add_column(no_wrap=True)
-        table.add_column()
-        for said in self.talk.said:
+        # A row for each part, its mark and its words apart, as text, so the
+        # mouse can select the words (a Rich table can't be selected).
+        box = self.query_one("#said", Vertical)
+        shown = list(box.children)
+        for at, said in enumerate(self.talk.said):
             mark, style = MARKS.get(said.who, ("", ""))
             text = said.text
             if said.waiting:
                 text, style = (f"{text} …", style) if text else ("Claude is thinking…", "dim")
-            table.add_row(Text(mark, style=style), Text(text, style=style))
-        self.query_one("#said", Static).update(table)
+            if at < len(shown):
+                shown[at].query_one(".mark", Static).update(Text(mark, style=style))
+                shown[at].query_one(".words", Static).update(Text(text, style=style))
+            else:
+                box.mount(Horizontal(
+                    _Mark(Text(mark, style=style), classes="mark"), Static(Text(text, style=style), classes="words"),
+                    classes="said",
+                ))
+        for row in shown[len(self.talk.said):]:
+            row.remove()
         self.call_after_refresh(talk.scroll_end, animate=False)  # once the new text is laid out
         self.fit()
         self.show_keys()
@@ -676,7 +730,8 @@ class PanelScreen(SettingsScreen):
     def submitted(self, _event: Input.Submitted) -> None:
         self.action_enter()
 
-    def action_enter(self) -> None:
+    def action_enter(self, by: str = "key") -> None:
+        """Ret, or a click on its hint (`by` "keys")."""
         line = self.query_one(Input)
         text = line.value.strip()
         if text.startswith(":"):
@@ -691,10 +746,10 @@ class PanelScreen(SettingsScreen):
             line.value = ""
             self.ask(text)
         elif self.talk.offer():
-            self.take(self.talk.last)
+            self.take(self.talk.last, by)
 
     def action_take_tip(self) -> None:
-        self.take(self.talk.tip)
+        self.take(self.talk.tip, "tip")
 
     def action_page(self, pages: int) -> None:
         talk = self.query_one("#talk", VerticalScroll)

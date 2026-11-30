@@ -1,6 +1,6 @@
 [project]
 name = "hill-ops"
-version = "0.1.3"
+version = "0.1.4"
 description = "Runs a terminal app above a strip for its settings, help and commands, the two talking over a channel"
 authors = [
     { name = "Pierre Baume" }
@@ -44,3 +44,4 @@ hill-client = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests", "packages"]
+markers = ["bed: a scenario on the test bed, real palace in real hill-ops (tests/bed.py); run serially"]

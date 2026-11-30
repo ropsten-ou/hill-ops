@@ -19,6 +19,14 @@ auto_push = false
 """
 
 
+@pytest.fixture(autouse=True)
+def no_hold(monkeypatch):
+    """A Listing's lines move at once in tests, unless one holds them
+    (work/142's hold, tested on its own)."""
+    monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 0.0, raising=False)
+    monkeypatch.setattr(SettingsScreen, "HOVER_SECONDS", 0.0, raising=False)
+
+
 @pytest.fixture
 def files(tmp_path):
     (tmp_path / "editor.json").write_text(json.dumps({"ft:markdown": {"softwrap": True}}))
@@ -377,6 +385,26 @@ def test_a_listing_starts_on_its_selected_line(files):
     assert pick(files, LINES, selected="gone")["selected"] == "a"
 
 
+def test_a_labelled_separator_names_the_group_under_it_and_is_never_selected(files):
+    lines = [LINES[0], Entry("", separator=True, label="replica"), LINES[1]]
+    result = {}
+
+    async def go():
+        app = WithListing(files, lines)
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.pause()
+            item = app.screen.query("#body .row")[1]
+            result["rule"] = item.render_line(0).text
+            result["width"] = app.screen.query_one("#body").content_region.width
+            await pilot.press("down")
+            result["down"] = app.screen.entry.id
+
+    asyncio.run(go())
+    rule, width = result["rule"], result["width"]
+    assert rule.startswith("── replica ─") and len(rule) == width and set(rule[len("── replica "):]) == {"─"}
+    assert result["down"] == "b"  # stepped over it
+
+
 def test_new_lines_keep_the_selected_one(files):
     def update(screen):
         screen.show_entries("due", [Entry("new", "", "z"), *LINES])
@@ -414,7 +442,8 @@ def test_a_separator_draws_across_the_list_and_is_never_selected(files):
             app.screen.show_entries("due", [Entry("", separator=True), LINES[2]])
             await app.workers.wait_for_complete()
             await pilot.pause()
-            result["first"] = app.screen.entry.id
+            result["first"] = app.screen.entry  # its line went: nothing selected
+            await pilot.press("down")
             await pilot.press("enter")
             result["picked"] = [e.id for e in app.picked]
 
@@ -423,7 +452,7 @@ def test_a_separator_draws_across_the_list_and_is_never_selected(files):
         assert text == "─" * width
     assert result["narrow"][1] < result["wide"][1]
     assert (result["down"], result["past"], result["clicked"], result["up"]) == ("b", "b", "b", "a")
-    assert result["first"] == "c" and result["picked"] == ["c"]
+    assert result["first"] is None and result["picked"] == ["c"]
 
 
 def test_up_from_the_first_row_goes_to_the_tabs_where_arrows_switch_group(files):
@@ -489,3 +518,147 @@ def test_a_group_added_while_open(files):
     asyncio.run(go())
     assert result["group"] == "late"
     assert result["tabs"] == ["1 Late", "2 Due", "3 Panel"]
+
+
+# -- work/142: a Listing's updates redraw it in place, hold still while you
+# use it, and a click acts on the line it was pressed on.
+
+MANY = [Entry(f"line {n}", "", f"e{n}") for n in range(40)]
+
+
+def _listing(files, entries, body, selected=""):
+    """Run a panel with a Listing and `await body(app, pilot)` in it."""
+    async def go():
+        app = WithListing(files, entries, selected)
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.pause()
+            await body(app, pilot)
+
+    asyncio.run(go())
+
+
+def _rows(app):
+    return [str(w.render()) for w in app.screen.items()]
+
+
+def test_an_update_with_the_same_lines_redraws_the_rows_it_has(files):
+    seen = {}
+
+    async def body(app, pilot):
+        before = app.screen.items()
+        app.screen.show_entries("due", [Entry(f"{e.text} now", e.help, e.id) for e in LINES])
+        await pilot.pause()
+        seen["same"] = app.screen.items() == before
+        seen["rows"] = _rows(app)
+
+    _listing(files, LINES, body)
+    assert seen["same"]  # no row taken down and mounted again
+    assert seen["rows"] == ["first line now", "second line now", "third line now"]
+
+
+def test_lines_added_above_keep_the_cursors_line_where_it_is_on_screen(files):
+    seen = {}
+
+    def at(app):
+        return next(w.region.y for w in app.screen.items() if w.has_class("-selected"))
+
+    async def body(app, pilot):
+        for key in ("up", "up", "up"):  # from e19, at the view's foot, to e16, mid-view
+            await pilot.press(key)
+        await pilot.pause()
+        seen["before"] = at(app)
+        seen["shown"] = app.screen.query_one("#body").region.contains(0 + app.screen.query_one("#body").region.x, seen["before"])
+        app.screen.show_entries("due", [Entry("new 1", "", "n1"), Entry("new 2", "", "n2"), *MANY])
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.pause()
+        seen["after"] = at(app)
+        seen["selected"] = app.screen.entry.id
+
+    _listing(files, MANY, body, selected="e19")
+    assert seen["shown"] and seen["selected"] == "e16"
+    assert seen["after"] == seen["before"]
+
+
+def test_a_line_gone_from_under_the_cursor_leaves_nothing_selected(files):
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.press("down")  # on b
+        app.screen.show_entries("due", [LINES[0], LINES[2]])
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["entry"] = app.screen.entry
+        seen["marked"] = [w.has_class("-selected") for w in app.screen.items()]
+        await pilot.press("enter")
+        seen["picked"] = [e.id for e in app.picked]
+        await pilot.press("down")  # to the line now in its place
+        seen["down"] = app.screen.entry.id
+
+    _listing(files, LINES, body)
+    assert seen["entry"] is None and seen["marked"] == [False, False]
+    assert seen["picked"] == []  # Ret picks nothing it didn't aim at
+    assert seen["down"] == "c"
+
+
+def test_lines_that_move_wait_while_the_listing_is_held(files, monkeypatch):
+    monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 60.0, raising=False)
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.press("down")  # a key in the listing holds it
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["held"] = _rows(app)
+        seen["selected"] = app.screen.entry.id
+        # Text alone shows at once, and stands for the latest lines.
+        app.screen.show_entries("due", [Entry("first, changed", "", "a"), *LINES[1:]])
+        await pilot.pause()
+        seen["text"] = _rows(app)
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])
+        await pilot.pause()
+        monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 0.0)  # the hold ends
+        await pilot.pause(SettingsScreen.HOLD_CHECK * 3)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["after"] = _rows(app)
+        seen["after_selected"] = app.screen.entry.id
+
+    _listing(files, LINES, body)
+    assert seen["held"] == ["first line", "second line", "third line"] and seen["selected"] == "b"
+    assert seen["text"] == ["first, changed", "second line", "third line"]
+    assert seen["after"] == ["new", "first line", "second line", "third line"] and seen["after_selected"] == "b"
+
+
+def test_a_mouse_over_the_listing_holds_it(files, monkeypatch):
+    monkeypatch.setattr(SettingsScreen, "HOVER_SECONDS", 60.0, raising=False)
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.hover("#body .row", offset=(2, 2))
+        await pilot.pause()
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["rows"] = _rows(app)
+
+    _listing(files, LINES, body)
+    assert seen["rows"] == ["first line", "second line", "third line"]
+
+
+def test_a_click_acts_on_the_line_it_was_pressed_on(files):
+    seen = {}
+
+    async def body(app, pilot):
+        row = app.screen.items()[1]  # shows b
+        row.on_mouse_down(None)
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])  # b moves down a row
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        row.on_click()
+        seen["selected"] = app.screen.entry.id
+        seen["moved"] = [e.id for e in app.moved]
+
+    _listing(files, LINES, body)
+    assert seen["selected"] == "b" and seen["moved"] == ["b"]

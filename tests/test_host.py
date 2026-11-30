@@ -1,7 +1,10 @@
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 
@@ -62,6 +65,7 @@ def test_the_session_logs_its_start_and_end(monkeypatch, tmp_path, state_home):
     monkeypatch.setattr(Session, "tmux", lambda self, *args: subprocess.CompletedProcess(args, 0, "%0\n", ""))
     monkeypatch.setattr(host.subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(argv, 0, "", ""))
     monkeypatch.setattr(host.signal, "signal", lambda *args: None)
+    monkeypatch.setattr(host, "_version", lambda: "84271ae-dirty")
     old = state_home / "events" / "2026-08-01T09-00-00-1.jsonl"
     old.parent.mkdir(parents=True)
     old.write_text("{}\n")
@@ -72,6 +76,7 @@ def test_the_session_logs_its_start_and_end(monkeypatch, tmp_path, state_home):
     assert session.attach() == 2
     events = [json.loads(line) for line in session.log.path.read_text().splitlines()]
     assert [(e["event"], e.get("command"), e.get("status")) for e in events] == [("start", "palace", None), ("end", None, 2)]
+    assert events[0]["version"] == "84271ae-dirty"  # hill-ops's own, so a check reads which code runs (work/052)
     assert "secret" not in session.log.path.read_text()  # the program, not its arguments
     assert host._program(["/usr/local/bin/micro", "notes.md"]) == "micro"
     assert not old.exists()  # a month old: removed when a session starts
@@ -128,3 +133,59 @@ def test_the_clipboard_command_is_the_systems(monkeypatch):
     having("wl-copy", "xclip")
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     assert host._copy_command() == "wl-copy"
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+def test_a_start_a_few_rows_tall_still_has_its_strip(monkeypatch, tmp_path):
+    # Termux on the phone started hill-ops at 129x2 (work/049): tmux had no
+    # room to split off the strip, and the app ran alone.
+    run_dir = Path(tempfile.mkdtemp(prefix="wt", dir="/tmp"))  # socket paths must be short
+    monkeypatch.setenv("HILL_RUNTIME_DIR", str(run_dir))
+    monkeypatch.setenv("HILL_TMUX_NAME", f"hill-test-small-{os.getpid()}")
+    monkeypatch.delenv("TMUX", raising=False)
+    session = Session(["sleep", "60"])
+    try:
+        session.start(129, 2)
+        strip = session.tmux("show", "-gv", "@hill-strip").stdout.strip()
+        assert strip.startswith("%"), "no strip pane"
+    finally:
+        session.stop()
+        shutil.rmtree(run_dir, ignore_errors=True)
+
+
+def test_without_room_for_the_strip_hill_ops_says_why_and_stops(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("HILL_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("HILL_TMUX_NAME", "hill-t")
+    monkeypatch.delenv("HILL_SOCKET", raising=False)
+    monkeypatch.setattr(host.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(host.sys.stdout, "isatty", lambda: True)
+    calls = []
+
+    def tmux(self, *args):
+        calls.append(args)
+        if "split-window" in args:
+            return subprocess.CompletedProcess(args, 1, "", "no space for new pane\n")
+        return subprocess.CompletedProcess(args, 0, "%0\n" if "new-session" in args else "", "")
+
+    monkeypatch.setattr(Session, "tmux", tmux)
+    monkeypatch.setattr(Session, "attach", lambda self: pytest.fail("attached without a strip"))
+    assert host.run(["palace"], choice="new") == 1
+    assert "no room for the strip: no space for new pane" in capsys.readouterr().err
+    assert ("kill-server",) in calls
+
+
+def test_the_version_is_the_checkouts_git_describe_else_the_packages(tmp_path, monkeypatch):
+    # work/052: hill-ops's version in its start event, as palace's is in its hello (hill work/085).
+    repo = tmp_path / "checkout"
+    repo.mkdir()
+    git = lambda *args: subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True, text=True).stdout.strip()
+    git("init", "-q")
+    (repo / "a").write_text("a")
+    git("add", "a")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "a")
+    head = git("rev-parse", "--short", "HEAD")
+    assert host._version(repo) == head
+    (repo / "a").write_text("b")
+    assert host._version(repo) == f"{head}-dirty"
+    monkeypatch.setattr(host.importlib.metadata, "version", lambda name: {"hill-ops": "0.9.1"}[name])
+    assert host._version(tmp_path / "not-a-checkout") == "0.9.1"

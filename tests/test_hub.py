@@ -138,3 +138,24 @@ def test_an_app_reports_errors_once_it_has_said_hello(path):
         return [e for e in events if e[0] == "report"]
 
     assert run_hub(path, script) == [("report", "error", "demo", {"what": "push failed"})]
+
+
+def test_a_long_overview_keeps_the_connection(path):
+    # work/048: palace's Overview of ~120 items is over asyncio's 64 KiB line
+    # limit; the hub dropped the connection, palace said hello again, and the
+    # Overview never reached the panel.
+    async def script(hub, events):
+        reader, writer = await connect(str(path))
+        writer.write(line("hello", app="palace"))
+        lines = [{"id": f"p/work/{n:03}.md", "text": [["● ", "red"], [f"item {n} " + "x" * 400, ""]],
+                  "help": "Waits for your go. " + "y" * 600} for n in range(150)]
+        writer.write(line("overview", title="Overview", lines=lines))
+        writer.write(line("panes", view=None, claude=None))
+        await settle()
+        writer.close()
+        await settle()
+        return len(line("overview", lines=lines)), [e[0] for e in events if isinstance(e, tuple)]
+
+    size, seen = run_hub(path, script)
+    assert size > 64 * 1024
+    assert seen == ["hello", "overview", "panes", "leave"]

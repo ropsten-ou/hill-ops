@@ -11,6 +11,13 @@ runs over it, go to windows of their own, which are never shown, and come
 back as they were. New panes start in such a window too, then join the
 window, so nothing jumps while they start.
 
+Below a width (Layout → One pane below), such as a phone's, one pane shows
+at a time at the window's full width, the strip under it, and the strip's
+tabs move between them: the app's, the view's, the Claude pane's and the
+program over the side panes while it runs. The app's pane stays the anchor
+of the window: the tab shown takes its place by a swap, so the strip is
+never alone in the window (work/047).
+
 The widths are hill-ops's Layout settings, a share of the window's width each;
 when the window changes size, a tmux hook applies them again at once. The
 strip follows what happens in the window through tmux's control mode: which
@@ -25,7 +32,8 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+import time
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -47,6 +55,15 @@ CLAUDE_WIDTH = Setting(
     "How much of the window's width the Claude pane takes, on the right of the app's panes; off hides it.",
     ["off", *WIDTHS], "30%",
 )
+ONE_PANE = Setting(
+    ("layout", "one_below"), "One pane below",
+    "Below this many columns, such as on a phone, one pane shows at a time at the window's full width, "
+    "with tabs in the strip to move between them; off keeps the panes side by side however narrow.",
+    ["off", "60", "80", "100", "120"], "100",
+)
+TABS = ("app", "view", "claude", "over")
+"""The tabs one pane at a time has, in their order: the app, the view, the
+Claude pane and the program over the side panes."""
 PANEL_SHARES = [f"{n}%" for n in range(25, 80, 5)]
 """The shares of the panel Claude's side can take, once its border is dragged."""
 PANEL_CLAUDE = Setting(
@@ -58,6 +75,15 @@ PANEL_CLAUDE = Setting(
 )
 PANEL_HEIGHT = panel_settings()[0]
 """How much of the window's height the strip's panel takes: settings-panel's own setting."""
+
+
+def stamp() -> tuple[str, ...]:
+    """What follows a `select-pane` that moves the focus, in the same tmux
+    call: @hill-mouse-at set to now, in ms of time.monotonic(), as
+    hill-client's take_focus() sets it to its move's time. A move made
+    before, handled late by a busy program, then can't take the focus
+    back (hill work/125)."""
+    return (";", "set", "-g", "@hill-mouse-at", str(int(1000 * time.monotonic())))
 
 
 class Tmux:
@@ -82,12 +108,14 @@ class Tmux:
     async def notifications(self) -> AsyncIterator[tuple[str, list[str]]]:
         """What tmux's control mode reports, as (name, arguments), such as
         ("%window-pane-changed", ["@0", "%3"]), until the session ends. The
-        control client never changes the window's size, and takes no output."""
+        control client never changes the window's size, and takes no output;
+        it follows @hill-away, the terminal's focus, as the subscription
+        `hill-away` (tmux.conf; work/057)."""
         socket = os.environ.get("TMUX", "").split(",")[0]
         env = {k: v for k, v in os.environ.items() if k != "TMUX"}
         process = await asyncio.create_subprocess_exec(
             "tmux", *(["-S", socket] if socket else []), "-C", "attach", "-t", SESSION, ";",
-            "refresh-client", "-f", "no-output",
+            "refresh-client", "-f", "no-output", ";", "refresh-client", "-B", "hill-away::#{@hill-away}",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
             limit=1024 * 1024,
         )
@@ -178,6 +206,20 @@ class Layout:
         self.row: list[str] = []
         """The panes above the strip, beside the app, left to right; none
         while the strip is under the app."""
+        self.one_below: int | None = int(ONE_PANE.default)
+        """Below this many columns, one pane shows at a time (Layout → One
+        pane below); None for never."""
+        self.one: str | None = None
+        """The pane shown alone over the strip, in the app's place, while
+        one pane shows at a time; None while they show side by side."""
+        self.tab = "app"
+        """The tab shown while one pane shows at a time (TABS)."""
+        self.tab_before = "app"
+        """The tab shown before the program over the side panes took it."""
+        self.trace: Callable[..., None] | None = None
+        """Called as `trace(event, **fields)` when the layout moves the focus
+        or hides the pane that has it, for the event log's trace of the
+        focus (events.TRACE)."""
 
     # -- what runs where --
 
@@ -281,8 +323,11 @@ class Layout:
         if self.colors is not None:
             self._style(pane)
         self.over = (side, pane)
+        self.tab_before, self.tab = self.tab, "over"
         self.arrange()
-        self.tmux.run("select-pane", "-t", pane)
+        if self.trace is not None:
+            self.trace("focus.select", pane=pane, name=side.name, why="over")
+        self.tmux.run("select-pane", "-t", pane, *stamp())
         self.tmux.run("wait-for", "-S", placed_channel(pane))  # its program can start
         return pane
 
@@ -292,6 +337,8 @@ class Layout:
             return
         _, pane = self.over
         self.over = None
+        if self.tab == "over":
+            self.tab = self.tab_before
         self.arrange()
         self.tmux.run("kill-pane", "-t", pane)
 
@@ -318,11 +365,111 @@ class Layout:
 
     def arrange(self) -> None:
         """Put the panes that belong above the strip there, hide those that
-        don't, and size them all."""
-        row = self.wanted()
-        if row != self.row:
-            self._arrange(row)
+        don't, and size them all: side by side, or one at a time below the
+        width (Layout → One pane below)."""
+        if self.narrow():
+            if self.one is None:
+                self._arrange([])  # the strip under the app, the rest out of sight
+                self.one = self.app
+            self._show_alone(self._tab_pane())
+        else:
+            if self.one is not None:
+                self._show_alone(self.app)
+                self.one = None
+            row = self.wanted()
+            if row != self.row:
+                self._arrange(row)
         self.apply()
+
+    # -- one pane at a time --
+
+    def width(self) -> int | None:
+        """The window's width, in columns, or None if tmux doesn't say."""
+        width = self.tmux.run("display", "-p", "-t", self.strip, "#{window_width}")
+        return int(width) if width.isdigit() else None
+
+    def narrow(self) -> bool:
+        """Whether the window is narrower than Layout → One pane below, so
+        one pane shows at a time."""
+        width = self.width()
+        return self.one_below is not None and width is not None and 0 < width < self.one_below
+
+    def _place_pane(self, place: str) -> str | None:
+        """The pane of a tab, if it has one now: the Claude pane only while
+        Layout → Claude width isn't off."""
+        if place == "app":
+            return self.app
+        if place == "over":
+            return self.over[1] if self.over else None
+        running = self.side.get(place)
+        if running is None or (place == "claude" and not self.claude_shown):
+            return None
+        return running[1]
+
+    def _tab_pane(self) -> str:
+        """The pane of the tab shown; a tab that has lost its pane gives the
+        app's tab back."""
+        pane = self._place_pane(self.tab)
+        if pane is None:
+            self.tab = "app"
+            return self.app
+        return pane
+
+    def _show_alone(self, pane: str) -> None:
+        """Show `pane` over the strip in place of the one there, which goes
+        out of sight at its size, by a swap. The focus goes with it if the
+        one there had it."""
+        current = self.one
+        if current is None or pane == current:
+            return
+        active = self.tmux.run("display", "-p", "-t", current, "#{pane_active}") == "1"
+        self._hide(current, self._size(current), "swap-pane", "-d", "-s", pane, "-t", current)
+        self.one = pane
+        if active:
+            if self.trace is not None:
+                self.trace("focus.select", pane=pane, name=self._name(pane), why="tab")
+            self.tmux.run("select-pane", "-t", pane, *stamp())
+
+    def tabs(self) -> list[tuple[str, str | None, bool]]:
+        """The tabs while one pane shows at a time, as (place, name, shown),
+        in TABS order: the side programs' names, None for the app's; none
+        while the panes show side by side."""
+        if self.one is None:
+            return []
+        tabs = []
+        for place in TABS:
+            pane = self._place_pane(place)
+            if pane is not None:
+                name = None if place == "app" else self._name(pane)
+                tabs.append((place, name, pane == self.one))
+        return tabs
+
+    def select_tab(self, place: str) -> str | None:
+        """Show the tab of `place`, which takes the focus; its pane, or None
+        for a tab there isn't (or while the panes show side by side)."""
+        if self.one is None or place not in TABS:
+            return None
+        pane = self._place_pane(place)
+        if pane is None:
+            return None
+        self.tab = place
+        self.arrange()
+        if self.trace is not None:
+            self.trace("focus.select", pane=pane, name=self._name(pane), why="tab")
+        self.tmux.run("select-pane", "-t", pane, *stamp())
+        return pane
+
+    def home(self) -> str:
+        """The pane the focus goes back to when the one that had it goes:
+        the one shown alone, else the app's."""
+        return self.one or self.app
+
+    def mode(self) -> dict[str, str]:
+        """How the window shows its panes, for the app: {mode: columns}, or
+        {mode: one, tab: <place>} (the channel's layout.mode)."""
+        if self.one is None:
+            return {"mode": "columns"}
+        return {"mode": "one", "tab": next((place for place, _, shown in self.tabs() if shown), "app")}
 
     def _arrange(self, row: list[str]) -> None:
         if not row:
@@ -370,7 +517,11 @@ class Layout:
         """Put `pane` out of sight, in a window of its own (`break-pane`, or
         `how`), at `size`, the size it had shown: a program that rewraps its
         lines at another width, as claude does, can lose its place in them
-        (hill work/076)."""
+        (hill work/076). Hiding the pane that has the focus moves it: to the
+        pane swapped in, or, for break-pane, to another pane tmux picks; the
+        trace says so (hill work/125)."""
+        if self.trace is not None and self.tmux.run("display", "-p", "-t", pane, "#{pane_active}") == "1":
+            self.trace("focus.hidden", pane=pane, name=self._name(pane), how="swap" if how else "break")
         self.tmux.run(*(how or ("break-pane", "-d", "-s", pane)))
         if all(size):
             self.tmux.run("resize-window", "-t", pane, "-x", size[0], "-y", size[1])
@@ -425,7 +576,7 @@ class Layout:
 
     def shown(self) -> set[str]:
         """The panes in the window: the app's, the strip, and those beside the app."""
-        return {self.app, self.strip, *self.row}
+        return {self.one or self.app, self.strip, *self.row}
 
     def running(self) -> dict[str, str | None]:
         """The name of what runs in each place beside the app, or None."""
@@ -441,9 +592,14 @@ class Layout:
         programs' names, and the strip."""
         names = {self.app: app, self.strip: "the strip"}
         for side, pane in [*self.side.values(), *([self.over] if self.over else [])]:
-            if pane in self.row:
+            if pane in self.row or pane == self.one:
                 names[pane] = side.name
         return names
+
+    def _name(self, pane: str) -> str | None:
+        """The name of the side program in `pane`, shown or out of sight."""
+        sides = [*self.side.values(), *self.parked.values(), *([self.over] if self.over else [])]
+        return next((side.name for side, at in sides if at == pane), None)
 
     def forget(self, panes: set[str]) -> list[str]:
         """Forget the side programs whose pane isn't among `panes`, every
@@ -460,6 +616,10 @@ class Layout:
         if self.over is not None and self.over[1] not in panes:
             gone.append(self.over[0].name)
             self.over = None
+        if gone and self.one is not None and self.one not in panes:
+            # The pane shown alone exited: the app comes back over the strip.
+            self.tmux.run("join-pane", "-v", "-b", "-f", "-d", "-s", self.app, "-t", self.strip)
+            self.one = self.app
         if gone:
             left = [p for p in self.row if p in panes]
             if self.row and not left:

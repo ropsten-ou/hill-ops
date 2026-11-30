@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -153,6 +154,53 @@ def test_client_calls_handlers_and_says_hello_again_after_a_restart(path):
     assert again[0]["method"] == "hello"
 
 
+def test_client_calls_its_hello_handler_at_each_hello(path):
+    # hill-ops starts a fresh peer at each hello, so an app sends again what
+    # that peer should hold (palace's overview, hill work/128).
+    async def go():
+        hellos = []
+        client = Client(path, "palace")
+        client.on_hello(lambda: hellos.append(client.connected))
+        task = asyncio.create_task(client.run())
+        server = Server(path)
+        await server.start()
+        await server.until(1)
+        await asyncio.sleep(0.05)
+        first = list(hellos)
+        await server.stop()
+        restarted = Server(path)
+        await restarted.start()
+        await restarted.until(1)
+        await asyncio.sleep(0.05)
+        client.close()
+        await restarted.stop()
+        await task
+        return first, hellos
+
+    first, hellos = asyncio.run(go())
+    assert first == [True]  # called once connected, after hello
+    assert hellos == [True, True]  # and again after the strip restarted
+
+
+def test_hello_names_the_tabs_when_given(path, monkeypatch):
+    monkeypatch.setenv("HILL_SOCKET", path)
+
+    async def go(**tabs):
+        client = Client.from_env("palace", **tabs)
+        task = asyncio.create_task(client.run())
+        server = Server(path)
+        await server.start()
+        (hello,) = await server.until(1)
+        client.close()
+        await server.stop()
+        await task
+        return hello["params"]
+
+    named = asyncio.run(go(tabs={"app": "Notes", "view": "Preview", "claude": "Claude"}))
+    assert named["tabs"] == {"app": "Notes", "view": "Preview", "claude": "Claude"}
+    assert "tabs" not in asyncio.run(go())  # the strip's defaults then
+
+
 def test_outside_hill_there_is_no_client(monkeypatch):
     monkeypatch.delenv("HILL_SOCKET", raising=False)
     assert Client.from_env("palace") is None
@@ -220,6 +268,59 @@ def test_take_focus_never_follows_a_move_older_than_one_that_took_it_elsewhere(m
 
 
 @pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
+def test_take_focus_writes_a_line_to_the_event_log_the_strip_names(monkeypatch, tmp_path):
+    name = f"hill-client-trace-{os.getpid()}"
+
+    def tmux(*args):
+        return subprocess.run(["tmux", "-L", name, *args], capture_output=True, text=True).stdout.strip()
+
+    claude = tmux("-f", os.devnull, "new-session", "-d", "-s", "hill", "-x", "80", "-y", "24", "-P", "-F", "#{pane_id}", "sleep 60")
+    socket = tmux("display", "-p", "#{socket_path}")
+    log = tmp_path / "events with a space.jsonl"
+    try:
+        preview = tmux("split-window", "-h", "-d", "-t", claude, "-P", "-F", "#{pane_id}", "sleep 60")
+        strip = tmux("split-window", "-v", "-d", "-l", "3", "-t", preview, "-P", "-F", "#{pane_id}", "sleep 60")
+        tmux("set", "-g", "@hill-strip", strip)
+        monkeypatch.setenv("TMUX", f"{socket},1,0")
+        assert take_focus(preview, when=time.monotonic() - 1)  # no log named: nothing written
+        log.write_text("")
+        tmux("set", "-g", "@hill-events", str(log))
+        assert take_focus(claude, when=time.monotonic() - 0.2)  # a move made 0.2 s ago
+        assert take_focus(claude)  # has it already
+        assert not take_focus(preview, when=10.0)  # a move older than the last that took it
+        hover = Hover()
+        hover.moved((39, 5), "preview", focused=False)  # where the mouse was: at its left edge
+        monkeypatch.setenv("TMUX_PANE", preview)
+        assert hover.take_focus(time.monotonic())
+        tmux("select-pane", "-t", strip)
+        tmux("set", "-g", "@hill-keep", "1")
+        assert not take_focus(claude)  # the strip keeps it
+        tmux("set", "-gu", "@hill-events")  # the log turned off
+        assert not take_focus(preview)
+        other = tmp_path / "gone.jsonl"
+        tmux("set", "-g", "@hill-events", str(other))  # a log that isn't there: not made
+        assert not take_focus(claude) and not other.exists()
+    finally:
+        tmux("kill-server")
+        Path(socket).unlink(missing_ok=True)
+    lines = [json.loads(text) for text in log.read_text().splitlines()]
+    assert [(e["event"], e["app"], e["pane"], e["given"], e["result"]) for e in lines] == [
+        ("focus.take", None, claude, True, "granted"),
+        ("focus.take", None, claude, False, "granted"),
+        ("focus.take", None, preview, True, "beaten"),
+        ("focus.take", None, preview, True, "granted"),
+        ("focus.take", None, claude, False, "refused"),
+    ]
+    # Where the mouse was, in the pane, and the pane's size: a move at its
+    # edge may be a brush on the way past, one in the middle can't.
+    width = int(lines[0]["cols"])
+    assert [(e.get("x"), e.get("y"), e["cols"], e["rows"]) for e in lines[2:4]] == [
+        (None, None, 80 - width - 1, 20), (39, 5, 80 - width - 1, 20)]
+    assert 200 <= lines[0]["age"] < 2000 and lines[1]["age"] < 200
+    assert all(isinstance(e["ms"], int) and e["time"] for e in lines)
+
+
+@pytest.mark.skipif(shutil.which("tmux") is None, reason="needs tmux")
 def test_copy_hands_the_text_to_tmuxs_copy_command(monkeypatch, tmp_path):
     name = f"hill-client-copy-{os.getpid()}"
 
@@ -259,16 +360,36 @@ def test_hover_takes_the_focus_lazily(monkeypatch):
     assert not hover.moved((1, 3), None, focused=False)  # over nothing that takes the focus
 
     asked = []
-    monkeypatch.setattr(hill_client, "_take", lambda pane, when: asked.append(when) or (False, False))
+    monkeypatch.setattr(hill_client, "_take", lambda pane, when, at=None: asked.append(when) or (False, False))
     assert not hover.take_focus() and not hover.take_focus()  # hill-ops's strip keeps it
     assert asked == [None] and not hover.beaten  # not asked again at once
 
 
 def test_hover_asks_again_at_once_after_a_late_move(monkeypatch):
     asked = []
-    monkeypatch.setattr(hill_client, "_take", lambda pane, when: asked.append(when) or (False, True))
+    monkeypatch.setattr(hill_client, "_take", lambda pane, when, at=None: asked.append(when) or (False, True))
     hover = Hover()
     # Refused: a move made after it took the focus elsewhere.
     assert not hover.take_focus(1.0) and hover.beaten
     assert not hover.take_focus(2.0)
     assert asked == [1.0, 2.0]  # no RETRY wait: the next move may well be newer
+
+
+def test_hover_leaves_the_asking_to_the_relay_its_program_runs_behind(monkeypatch):
+    # hill work/125: behind hill-ops's relay, which asks for the focus as it
+    # reads each move, a second ask stamped as the program parsed the move,
+    # late while it's busy, beat a move into the next pane and took the focus back.
+    asked = []
+    monkeypatch.setattr(hill_client, "_take", lambda pane, when, at=None: asked.append(when) or (True, False))
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/default,1,0")
+    monkeypatch.setenv("TMUX_PANE", "%2")
+    monkeypatch.setenv("HILL_RELAYED", "/tmp/tmux-1/default,1,0 %2")
+    hover = Hover()
+    assert not hover.take_focus(1.0) and not hover.beaten
+    assert asked == []
+    # Inherited by a program in another pane, or another tmux, it doesn't count.
+    monkeypatch.setenv("TMUX_PANE", "%0")
+    assert hover.take_focus(2.0) and asked == [2.0]
+    monkeypatch.setenv("TMUX_PANE", "%2")
+    monkeypatch.setenv("TMUX", "/tmp/tmux-1/other,7,0")
+    assert hover.take_focus(3.0) and asked == [2.0, 3.0]

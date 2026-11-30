@@ -5,6 +5,8 @@ a list of lines to pick from instead (a Listing)."""
 
 from __future__ import annotations
 
+import time
+
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
@@ -84,14 +86,25 @@ class Tab(Static):
 
 class Item(Static):
     """A setting, as a tile or a list row. Clicking selects it; clicking it
-    again changes it, like tapping a button in a game's menu."""
+    again changes it, like tapping a button in a game's menu. A Listing's
+    line acts on the line it was pressed on, by its id, even if the lines
+    moved before the button came up."""
 
     def __init__(self, index: int, kind: str) -> None:
         super().__init__(classes=kind)
         self.index = index
+        self._pressed: str | None = None
+        """The id of the Listing line shown when the button went down."""
+
+    def on_mouse_down(self, _event: events.MouseDown | None) -> None:
+        screen = self.screen
+        group = screen.group if isinstance(screen, SettingsScreen) else None
+        if isinstance(group, Listing) and self.index < len(group.entries):
+            self._pressed = group.entries[self.index].id or None
 
     def on_click(self) -> None:
-        self.screen.item_clicked(self.index)
+        pressed, self._pressed = self._pressed, None
+        self.screen.item_clicked(self.index, pressed)
 
 
 class _Divider(Static):
@@ -115,6 +128,12 @@ class _Divider(Static):
             if isinstance(self.screen, SettingsScreen):
                 self.screen.side_dragged(self.screen.size.width - event.screen_x - 1)
         event.stop()
+
+
+def _shape(entries: list[Entry]) -> list[tuple[str, bool, str]]:
+    """What of a Listing's lines makes them stay put or move: their ids,
+    separators and separators' labels, not their text."""
+    return [(e.id, e.separator, e.label if e.separator else "") for e in entries]
 
 
 class SettingsScreen(ModalScreen[None]):
@@ -166,6 +185,15 @@ class SettingsScreen(ModalScreen[None]):
     SettingsScreen #help { height: auto; max-height: 3; padding: 0 1; }
     """
 
+    HOLD_SECONDS = 3.0
+    """How long a key, click, scroll or mouse move in a Listing holds its
+    lines still: an update that adds, removes or moves lines waits."""
+    HOVER_SECONDS = 15.0
+    """How long the mouse resting over a Listing holds it, after the last
+    mouse event there: a terminal never says the mouse left it."""
+    HOLD_CHECK = 0.5
+    """How often a held update looks whether the hold has ended."""
+
     BINDINGS = [
         Binding("escape", "close", priority=True),
         Binding("up", "move('up')", priority=True),
@@ -204,6 +232,18 @@ class SettingsScreen(ModalScreen[None]):
         settings; None for under them."""
         self.is_beside = False
         """Whether it's beside the settings now: asked to be, with room."""
+        self.lost: set[str] = set()
+        """The Listings whose selected line an update took away: nothing is
+        selected there until you move."""
+        self._touched = 0.0
+        """When a key, click, scroll or mouse move was last in a Listing
+        (time.monotonic), for the hold."""
+        self._moused = 0.0
+        """When the last mouse event was over a Listing's lines."""
+        self.held: dict[str, list[Entry]] = {}
+        """The latest lines of each Listing an update holds back while it's
+        held (show_entries)."""
+        self._hold_timer = None
 
     # -- the panel's own state, read fresh so changes apply right away --
 
@@ -229,7 +269,7 @@ class SettingsScreen(ModalScreen[None]):
     def entry(self) -> Entry | None:
         """A Listing's selected line, if it's shown and has lines."""
         group = self.group
-        if not isinstance(group, Listing) or not group.entries:
+        if not isinstance(group, Listing) or not group.entries or group.id in self.lost:
             return None
         entry = group.entries[min(self.selected[group.id], len(group.entries) - 1)]
         return None if entry.separator else entry
@@ -397,7 +437,7 @@ class SettingsScreen(ModalScreen[None]):
         self.show_keys()
         for item in items:
             self.render_item(item)
-        if items:
+        if items and self.group.id not in self.lost:
             self.select(self.selected[self.group.id])
         else:
             self.show_help()
@@ -422,10 +462,10 @@ class SettingsScreen(ModalScreen[None]):
     def render_item(self, item: Item) -> None:
         if isinstance(self.group, Listing):
             entry = self.group.entries[item.index]
+            item.set_class(entry.separator, "-separator")
             if entry.separator:
                 # A Rule takes the width it's drawn at, so it follows a resize.
-                item.add_class("-separator")
-                item.update(Rule(style=""))
+                item.update(Rule(title=f"── {entry.label}", align="left", style="") if entry.label else Rule(style=""))
                 return
             text = entry.text
             item.update(text if isinstance(text, Text) else Text(str(text)))
@@ -450,15 +490,17 @@ class SettingsScreen(ModalScreen[None]):
         item.update(row)
 
     def items(self) -> list[Item]:
-        return list(self.query(Item))
+        """The rows or tiles shown, in order; not those on their way out."""
+        return [item for item in self.query(Item) if not item.has_class("-gone")]
 
-    def select(self, index: int) -> None:
+    def select(self, index: int, scroll: bool = True) -> None:
         items = self.items()
         if not items:
             return
         index = max(0, min(index, len(items) - 1))
         if isinstance(self.group, Listing):
             index = next((i for i in (self._pickable(index, 1), self._pickable(index, -1)) if i is not None), index)
+        self.lost.discard(self.group.id)
         previous = self.selected[self.group.id]
         self.selected[self.group.id] = index
         for item in items:
@@ -467,7 +509,8 @@ class SettingsScreen(ModalScreen[None]):
             for i in {previous, index}:
                 if i < len(items):
                     self.render_item(items[i])
-        self.query_one("#body", VerticalScroll).scroll_to_widget(items[index], animate=False)
+        if scroll:
+            self.query_one("#body", VerticalScroll).scroll_to_widget(items[index], animate=False)
         self.show_help()
 
     def show_help(self, note: str | None = None, error: bool = False) -> None:
@@ -491,12 +534,20 @@ class SettingsScreen(ModalScreen[None]):
             text.append(note or f"{self.group.where} · default {setting.show(setting.default)}", style="dim")
         self.query_one("#help", Static).update(text)
 
-    def item_clicked(self, index: int) -> None:
-        if isinstance(self.group, Listing) and self.group.entries[index].separator:
-            return
+    def item_clicked(self, index: int, id: str | None = None) -> None:
+        """A click on row or tile `index`; in a Listing, on the line with
+        `id` if given (the one the button went down on), wherever it is now,
+        and nothing if it has gone."""
+        if isinstance(self.group, Listing):
+            self._touched = time.monotonic()
+            entries = self.group.entries
+            if id is not None and not (index < len(entries) and entries[index].id == id):
+                index = next((i for i, e in enumerate(entries) if e.id == id and not e.separator), -1)
+            if not 0 <= index < len(entries) or entries[index].separator:
+                return
         if self.on_tabs:
             self.set_tabs(False)
-        if index == self.selected[self.group.id]:
+        if index == self.selected[self.group.id] and self.group.id not in self.lost:
             self.action_change(1)
         else:
             self.select(index)
@@ -531,7 +582,8 @@ class SettingsScreen(ModalScreen[None]):
         if count == 0:
             return True
         if isinstance(self.group, Listing):
-            return self._pickable(index + step, step) is None
+            start = index if step > 0 and self.group.id in self.lost else index + step
+            return self._pickable(start, step) is None
         if self.view == "list":
             return not 0 <= index + step < count
         cols = self.cols
@@ -576,8 +628,11 @@ class SettingsScreen(ModalScreen[None]):
             self.beyond("right")
             return
         if isinstance(self.group, Listing):
+            self._touched = time.monotonic()
             step = 1 if direction == "down" else -1
-            if direction in ("up", "down") and (to := self._pickable(index + step, step)) is not None:
+            # From a line that went, ↓ goes to the line now in its place.
+            start = index if step > 0 and self.group.id in self.lost else index + step
+            if direction in ("up", "down") and (to := self._pickable(start, step)) is not None:
                 self.select(to)
                 self._moved()
             return
@@ -605,6 +660,7 @@ class SettingsScreen(ModalScreen[None]):
             return
         group = self.group
         if isinstance(group, Listing):
+            self._touched = time.monotonic()
             if delta > 0 and (entry := self.entry) is not None and group.on_pick is not None:
                 group.on_pick(entry)
             return
@@ -656,17 +712,115 @@ class SettingsScreen(ModalScreen[None]):
 
     def show_entries(self, listing: str, entries: list[Entry]) -> None:
         """Give the Listing with the id `listing` new lines, and show them if
-        it's shown, the same line selected (by its `id`) if it's still
-        there."""
+        it's shown, in place: the rows it has are redrawn, and only those
+        that come or go are mounted or removed. The selected line stays
+        selected, by its `id`, at the same row on screen; if it has gone,
+        nothing is selected until you move.
+
+        While the Listing is held (a key, click, scroll or mouse move in it
+        under `HOLD_SECONDS` ago, or the mouse resting over it, under
+        `HOVER_SECONDS` since its last event there), lines that differ
+        only in their text show at once, and lines that come, go or move
+        wait, the latest kept, until the hold ends."""
         group = next((g for g in self.groups if isinstance(g, Listing) and g.id == listing), None)
         if group is None:
             return
+        self.held.pop(listing, None)
+        shown = self.group is group and self.is_mounted
+        if shown and _shape(entries) != _shape(group.entries) and self.holding():
+            self.held[listing] = entries
+            if self._hold_timer is None:
+                self._hold_timer = self.set_interval(self.HOLD_CHECK, self._release)
+            return
+        self._show_entries(group, entries, shown)
+
+    def holding(self) -> bool:
+        """Whether the Listing shown is held: lines that would move wait."""
+        now = time.monotonic()
+        if now - self._touched < self.HOLD_SECONDS:
+            return True
+        if now - self._moused < self.HOVER_SECONDS:
+            body = self.query("#body")
+            return bool(body) and body.first().is_mouse_over
+        return False
+
+    def _release(self) -> None:
+        """The timer while updates are held: once the hold ends, they show."""
+        if self.held and self.holding() and self.held.keys() <= {self.group.id}:
+            return
+        held, self.held = self.held, {}
+        if self._hold_timer is not None:
+            self._hold_timer.stop()
+            self._hold_timer = None
+        for listing, entries in held.items():
+            self.show_entries(listing, entries)
+
+    def _show_entries(self, group: Listing, entries: list[Entry], shown: bool) -> None:
+        listing = group.id
         old = self.entry if self.group is group else None
+        was = self.selected[listing]
         group.entries = entries
         at = next((i for i, e in enumerate(entries) if old is not None and old.id and e.id == old.id), None)
-        self.selected[listing] = at if at is not None else min(self.selected[listing], max(0, len(entries) - 1))
-        if self.group is group:
+        if at is not None:
+            self.selected[listing] = at
+        else:
+            self.selected[listing] = min(was, max(0, len(entries) - 1))
+            if old is not None:
+                self.lost.add(listing)
+        if not shown:
+            return
+        items = self.items()
+        if not entries or not items or not items[0].has_class("-entry"):
             self.run_worker(self.show_group(), exclusive=True)
+            return
+        body = self.query_one("#body", VerticalScroll)
+        scroll = body.scroll_y
+        for item in items[len(entries):]:
+            item.add_class("-gone")
+            item.display = False
+            item.remove()
+        new = [Item(i, "row -entry") for i in range(len(items), len(entries))]
+        if new:
+            body.mount_all(new)
+        for item in self.items():
+            self.render_item(item)
+        self._fit_body()
+        if listing in self.lost:
+            for item in self.items():
+                item.remove_class("-selected")
+            self.show_help()
+            return
+        self.select(self.selected[listing], scroll=False)
+        if at is not None and at != was:
+            # The selected line keeps its row on screen: the lines scroll by
+            # as many rows as it moved, once they are laid out.
+            self.call_after_refresh(self._keep_row, scroll + at - was)
+
+    def _keep_row(self, y: float) -> None:
+        body = self.query_one("#body", VerticalScroll)
+        body.scroll_to(y=y, animate=False)
+        items = self.items()
+        if (at := self.selected[self.group.id]) < len(items):
+            body.scroll_to_widget(items[at], animate=False)
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        self._mouse_in_listing(event)
+
+    def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
+        self._mouse_in_listing(event, touch=True)
+
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._mouse_in_listing(event, touch=True)
+
+    def _mouse_in_listing(self, event: events.MouseEvent, touch: bool = False) -> None:
+        """A mouse event over a Listing's lines: it holds them (holding)."""
+        if not isinstance(self.group, Listing) or event.widget is None:
+            return
+        body = self.query("#body")
+        if body and body.first() in event.widget.ancestors_with_self:
+            self._moused = time.monotonic()
+            if touch:
+                self._touched = self._moused
 
     def select_entry(self, listing: str, id: str) -> bool:
         """Put the cursor of the Listing with the id `listing` on its line
