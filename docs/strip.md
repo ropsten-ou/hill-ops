@@ -46,7 +46,8 @@ fewer rows and redraws, so a change shows as you make it. The settings open
 on the group the app asked for, under a tab for each of every known app's
 groups (the running app's first) and hill-ops's own, Layout and Hill (Hill →
 Group tabs can put the tabs below them instead), with the selected setting's description right
-under them. An app that sends an overview (see The channel) has it as the
+under them, or at the top of Claude's side when that is beside them, with
+room for all of it (hill work/182), each of its parts starting a row there (hill work/185). An app that sends an overview (see The channel) has it as the
 panel's first tab, before the settings, and the panel opens on it unless
 the app asks for a group: lines to pick from, such as palace's work items
 that wait on you, kept current while the panel is open. ↑ from the first

@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import sys
 import tempfile
 import time
@@ -16,6 +17,7 @@ from textual.pilot import _get_mouse_message_arguments
 from keyline import Keyline
 from settings_panel import SettingsScreen
 import hill_ops.panel
+from hill_ops import claude
 from hill_ops.events import EVENTS, SNAPSHOTS, TRACE, EventLog
 from hill_ops.layout import ONE_PANE, PANEL_CLAUDE
 from hill_ops.panel import Panel, SettingsApp
@@ -1083,7 +1085,7 @@ def test_an_apps_keys_go_in_the_log_by_name_a_run_on_one_line(env, monkeypatch):
     ]
     # The two refused leave a trace each: the field that failed, never its value (work/057).
     dropped = [json.loads(line) for line in log.path.read_text().splitlines() if '"used.dropped"' in line]
-    assert [{k: v for k, v in e.items() if k != "time"} for e in dropped] == [
+    assert [{k: v for k, v in e.items() if k not in ("time", "ms", "last_ms")} for e in dropped] == [
         {"event": "used.dropped", "app": "demo", "field": "action", "times": 1},
         {"event": "used.dropped", "app": "demo", "field": "part", "action": "zoom", "times": 1},
     ]
@@ -1105,6 +1107,9 @@ def tip_label(panel):
 
 
 def prompts(agent_log):
+    """The prompts Claude was sent; none where it never ran (no tip unasked, work/058)."""
+    if not agent_log.exists():
+        return []
     return [m["params"]["prompt"][0]["text"] for m in map(json.loads, agent_log.read_text().splitlines())
             if m.get("method") == "session/prompt"]
 
@@ -1132,7 +1137,44 @@ def rows(panel):
     return {w.id: (w.region.y, w.region.height) for w in panel.screen.query("#body, #help, #tabs, #talk, #tip, #line")}
 
 
+def tips_unasked(env):
+    """Hill → Claude's tips at `once a session`, which the default no longer is (hill-ops work/058)."""
+    (env.root / "hill" / "settings.json").write_text('{"open_at_start": false, "claude_tips": "once a session"}')
+
+
+def test_by_default_no_tip_comes_unasked_and_alt_c_still_asks_one(env, agent_log, monkeypatch):
+    """work/058: 2 of 143 tips offered unasked were taken, so by default (Hill → Claude's tips:
+    on Alt-c) none comes on the strip's line, as the panel opens or as the window changes size;
+    Alt-c asks one."""
+    monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
+    monkeypatch.setattr(hill_ops.panel, "RESIZE_SETTLE", 0.1)
+    monkeypatch.setenv("FAKE_TIP", '{"tip": "Press m for the map"}')
+    log = EventLog(env.root / "events.jsonl")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None and panel.window_seen is not None, "hello, and the window")
+        tmux.report("%layout-change", "@0", "abcd,200x60,0,0,0", "abcd,200x60,0,0,0", "*")  # another monitor
+        await asyncio.sleep(1)  # past TIP_AFTER and the resize's settling
+        await open_panel(demo, panel, pilot, tmux, "settings.open", group="preview")
+        await asyncio.sleep(0.5)
+        unasked = list(prompts(agent_log))
+        await pilot.press("alt+c")
+        await until(lambda: prompts(agent_log) and not panel.asking, "the tip asked")
+        demo.close()
+        await task
+        return unasked, tip_line(panel)
+
+    unasked, tip = run_panel(env, script, log)
+    assert unasked == []
+    assert tip == [("✦", "Press m for the map")]
+    assert [e["event"] for e in events_of(log) if e["event"] in ("claude.open", "tip")] == ["claude.open", "tip"]
+    assert hill_ops.panel.TIPS.default == "on Alt-c"
+
+
 def test_claude_offers_a_tip_once_a_session_and_the_panel_takes_it(env, agent_log, monkeypatch):
+    tips_unasked(env)
     monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
     monkeypatch.setenv("FAKE_TIP", json.dumps(
         {"tip": "You turn the preview off: keep it off?", "setting": {"group": "preview", "key": ["notes", "preview"], "value": False}}
@@ -1174,6 +1216,7 @@ def test_claude_offers_a_tip_once_a_session_and_the_panel_takes_it(env, agent_lo
 
 
 def test_the_panel_serves_a_tip_and_a_click_or_alt_c_gets_another(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setenv("FAKE_TIP", '{"tip": "Press m for the map"}')
     log = EventLog(env.root / "events.jsonl")
 
@@ -1209,6 +1252,7 @@ def test_the_panel_serves_a_tip_and_a_click_or_alt_c_gets_another(env, agent_log
 
 
 def test_the_tip_line_says_so_while_claude_is_looking(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setenv("FAKE_AGENT", "hang")  # no tip until the turn is cancelled
 
     async def script(panel, pilot, tmux):
@@ -1226,6 +1270,7 @@ def test_the_tip_line_says_so_while_claude_is_looking(env, agent_log, monkeypatc
 
 
 def test_a_question_in_the_panel_is_answered_above_the_tip_and_its_help_opens(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setenv("FAKE_ANSWER", 'g shows the map from the selected note.\n{"help": "map"}')
     readme = env.root / "README.md"
     readme.write_text("# demo\n\nThe map shows how notes link.\n")
@@ -1404,6 +1449,30 @@ def test_tips_that_are_off_and_a_claude_that_cant_start_say_so(env, agent_log, m
     assert said == ("hill", "Claude needs no-such-agent-here, which can't start")
     assert {"event": "problem", "text": said[1]} in [{k: e.get(k) for k in ("event", "text")} for e in events_of(log)]
     assert not agent_log.exists()  # no agent ran
+
+
+def test_a_claude_found_nowhere_says_how_to_get_it(env, agent_log, monkeypatch):
+    log = EventLog(env.root / "events.jsonl")
+    monkeypatch.setattr(claude, "AGENT_PLACES", (str(env.root / "home" / ".local" / "bin"),))
+    monkeypatch.setattr(socket, "gethostname", lambda: "homebox")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        monkeypatch.delenv("HILL_CLAUDE_AGENT")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")  # a launch from a bare PATH: the phone's mosh
+        await open_panel(demo, panel, pilot, tmux)
+        await pilot.press("h", "i", "enter")
+        await until(lambda: not panel.talk.said[-1].waiting, "the problem")
+        said = panel.talk.said[-1]
+        demo.close()
+        await task
+        return said.who, said.text
+
+    said = run_panel(env, script, log)
+    assert said == ("hill", "Claude needs claude-agent-acp, not found on homebox: npm install -g @agentclientprotocol/claude-agent-acp")
+    assert {"event": "problem", "text": said[1]} in [{k: e.get(k) for k in ("event", "text")} for e in events_of(log)]
 
 
 def test_down_and_up_move_between_the_settings_and_the_line(env):
@@ -2015,6 +2084,7 @@ def test_a_window_growing_while_the_layout_settles_is_not_a_dragged_border(env, 
 
 
 def test_a_new_window_size_is_logged_and_claude_offers_a_tip_about_the_layout(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setattr(hill_ops.panel, "RESIZE_SETTLE", 0.1)
     monkeypatch.setenv("FAKE_TIP", json.dumps(
         {"tip": "Wide window: a wider Claude pane?", "setting": {"group": "layout", "key": ["layout", "claude"], "value": "40%"}}
@@ -2166,6 +2236,7 @@ def test_claude_files_a_work_item_in_a_project(env, agent_log, monkeypatch):
 
 
 def test_an_offer_ret_cant_take_says_why_and_the_raw_reply_is_kept(env, agent_log, monkeypatch, tmp_path):
+    tips_unasked(env)  # this test is about a tip offered unasked
     # work/042: offers were dropped with nothing said, and no reply was kept to see why.
     state = tmp_path / "state"
     monkeypatch.setenv("HILL_STATE_HOME", str(state))
@@ -2751,6 +2822,7 @@ def x_of(keyline, key):
 
 
 def test_an_offer_is_taken_by_a_click_not_a_drag_and_the_log_says_how(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
     monkeypatch.setenv("FAKE_TIP", json.dumps(
         {"tip": "You turn the preview off: keep it off?", "setting": {"group": "preview", "key": ["notes", "preview"], "value": False}}
@@ -2790,6 +2862,7 @@ def test_an_offer_is_taken_by_a_click_not_a_drag_and_the_log_says_how(env, agent
 
 
 def test_ret_and_the_tips_offer_say_how_they_took_it(env, agent_log, monkeypatch):
+    tips_unasked(env)  # this test is about a tip offered unasked
     monkeypatch.setattr(hill_ops.panel, "TIP_AFTER", 0.2)
     monkeypatch.setenv("FAKE_TIP", '{"tip": "The preview has its settings", "command": "settings preview"}')
     log = EventLog(env.root / "events.jsonl")
@@ -2917,3 +2990,67 @@ def test_one_pane_at_a_time_the_panel_doesnt_open_at_start(env):
 
     assert run_panel(env, script, window_width=45) == (None, [])
 
+
+
+def test_beside_the_description_stays_on_claudes_top_row_with_an_answer_or_matches(env, agent_log, monkeypatch):
+    """hill work/182: beside the settings, the selected setting's description is on the top
+    row of Claude's side, and stays there with nothing said, with an answer shown and with
+    matches for words on the line; what's said or matched comes under it, the line at the
+    bottom."""
+    monkeypatch.setenv("FAKE_ANSWER", "g shows the map from the selected note.")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile, CLAUDE_KEYS)
+        demo.hello["commands"] = COMMANDS
+        demo.hello["help"] = HELP
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        await open_panel(demo, panel, pilot, tmux, "settings.open")
+        screen = panel.screen
+        await pilot.resize_terminal(140, 10)
+        await until(lambda: screen.is_beside, "beside")
+        await pilot.pause()
+
+        def where(state):
+            shown = {w.id: tuple(w.region) for w in screen.query("#side, #aside, #talk, #matches, #line")
+                     if w.display and w.region.height}
+            return state, shown, str(screen.query_one("#aside").render())
+
+        seen = [where("nothing said")]
+        screen.focus_line()
+        await pilot.press("h", "i", "enter")
+        await until(lambda: panel.talk.said and not panel.talk.said[-1].waiting, "the answer")
+        await pilot.pause()
+        seen.append(where("an answer"))
+        await pilot.press(*"sort")
+        await pilot.pause()
+        seen.append(where("matches"))
+        demo.close()
+        await task
+        return seen, screen.setting.help
+
+    seen, described = run_panel(env, script)
+    for state, shown, text in seen:
+        side, aside, line = shown["side"], shown.get("aside"), shown["line"]
+        assert aside is not None and aside[1] == side[1], (state, shown)  # on the top row
+        assert described[:20] in text, state
+        for under in ("talk", "matches"):
+            if under in shown:
+                assert shown[under][1] >= aside[1] + aside[3], (state, shown)
+        assert line[1] + line[3] == side[1] + side[3], (state, shown)  # the line at the bottom
+    assert "talk" in seen[1][1] and "matches" in seen[2][1]
+
+
+def test_an_overview_lines_help_may_be_spans_as_its_text_is():
+    """hill work/185: a line's help is a string or `[text, style]` spans, read as its text is."""
+    from hill_ops.panel import overview_entries
+    entries = overview_entries({"lines": [
+        {"id": "a", "text": "a", "help": [["Waits for your answer.", "bold"], ["\n", ""], ["Next: ", "bold"], ["the step", ""]]},
+        {"id": "b", "text": "b", "help": "plain"},
+        {"id": "c", "text": "c", "help": [["no such style", "not a style"], 7]},
+    ]})
+    first = entries[0].help
+    assert first.plain == "Waits for your answer.\nNext: the step"
+    assert [(first.plain[s.start:s.end], str(s.style)) for s in first.spans] == [("Waits for your answer.", "bold"), ("Next: ", "bold")]
+    assert str(entries[1].help) == "plain"
+    assert entries[2].help.plain == "no such style" and not entries[2].help.spans

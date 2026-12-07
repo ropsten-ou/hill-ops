@@ -6,6 +6,8 @@ import time
 import re
 from pathlib import Path
 
+import hill_ops.events
+
 from hill_ops.events import (
     EVENTS, EventLog, command_words, log_dir, prune, settings_words, used_refused, used_words,
 )
@@ -213,6 +215,22 @@ def test_uses_of_one_key_in_a_row_fold_into_one_line(state_home):
     used = [(e["app"], e["action"], e["part"], e["times"]) for e in lines(log.path) if e["event"] == "used"]
     assert used == [("palace", "cursor_down", "List", 3), ("palace", "cursor_down", "Map", 2), ("palace", "zoom", "List", 1)]
     assert lines(log.path)[0]["by"] == "key"
+
+
+def test_a_run_keeps_the_ms_of_its_first_use_and_of_its_last(state_home, monkeypatch):
+    # hill work/173: a run of wheel notches is one line, so the gap between a run and the
+    # one that undoes it needs when each began and ended, in ms of time.monotonic() as the
+    # trace's `ms`; the `time` in whole seconds at the first can't tell it.
+    clock = iter([1000, 1080, 1150, 2400, 2500])
+    monkeypatch.setattr(hill_ops.events, "_ms", lambda: next(clock), raising=False)
+    log = EventLog.new()
+    for _ in range(3):
+        log.use("palace", action="scroll_down", by="wheel", part="List")
+    log.use("palace", action="scroll_up", by="wheel", part="List")
+    log.use("palace", event="used.dropped", field="by", action="zoom")  # runs as `used` does
+    log.flush()
+    assert [(e["action"], e["times"], e["ms"], e["last_ms"]) for e in lines(log.path)] == [
+        ("scroll_down", 3, 1000, 1150), ("scroll_up", 1, 2400, 2400), ("zoom", 1, 2500, 2500)]
 
 
 def test_a_run_is_kept_only_while_the_log_is_on(tmp_path):

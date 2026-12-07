@@ -168,7 +168,10 @@ def test_a_status_set_and_an_item_filed_each_add_a_row_with_its_item_to_goes(bed
 def test_restart_all_and_quit_end_palace_at_once_while_a_sync_hangs(bed, hung):
     """hill work/109: `:restart all` with a hung `:sync` ends hill-ops with
     status 76 at once, says so in the event log and stops the script's
-    children; palace comes back, and `q` does the same with status 0."""
+    children; palace comes back, and `q` does the same with status 0.
+    hill work/174: the line says what the sync may have left undone, and the
+    palace that comes back says it once more, as the strip that heard it went."""
+    restarted = "sync stopped: palace restarted, before it finished: some repos may not be pulled or pushed"
     bed.start()
     app, strip = palace_up(bed)
     pid = start_hung_sync(bed, app, strip, hung)
@@ -178,11 +181,13 @@ def test_restart_all_and_quit_end_palace_at_once_while_a_sync_hangs(bed, hung):
     took = time.monotonic() - asked
     assert end["status"] == 76
     assert took < 3, f"hill-ops ended {took:.1f} s after :restart all"
-    assert "sync stopped: palace restarted" in [row.get("what") for row in of(bed, "error")]
+    assert [row.get("what") for row in of(bed, "error")].count(restarted) == 1
     until(lambda: not alive(pid), "the sync's child gone", timeout=2)
 
     until(lambda: len(of(bed, "start")) == 2, "hill-ops started again")
     app, strip = palace_up(bed)
+    until(lambda: [row.get("what") for row in of(bed, "error")].count(restarted) == 2,
+          "the palace that came back says it once")
     pid = start_hung_sync(bed, app, strip, hung)
 
     asked = time.monotonic()
@@ -191,7 +196,9 @@ def test_restart_all_and_quit_end_palace_at_once_while_a_sync_hangs(bed, hung):
     took = time.monotonic() - asked
     assert end["status"] == 0
     assert took < 3, f"hill-ops ended {took:.1f} s after q"
-    assert "sync stopped: palace quit" in [row.get("what") for row in of(bed, "error")]
+    assert "sync stopped: palace quit, before it finished: some repos may not be pulled or pushed" \
+        in [row.get("what") for row in of(bed, "error")]
+    assert [row.get("what") for row in of(bed, "error")].count(restarted) == 2  # said once, not again
     until(lambda: not alive(pid), "the sync's child gone", timeout=2)
     assert bed.terminal.wait(5) == 0
 
@@ -227,33 +234,52 @@ CONTRACT = {  # as ~/projects/scan writes it (desk work/190)
 
 
 def test_the_preview_shows_what_a_work_item_hands_a_run(bed):
-    """hill work/132: the scan's `contract` of an item shows in the preview,
-    under its next step, with why for each part that isn't ✓. palace reads
-    the scan's file only where ~/projects has `scan`: this one leaves the
-    file as written."""
+    """hill work/132, 183: the scan's `contract` of an item shows in the
+    preview under its next step; why each part that isn't ✓ falls short
+    follows only for an item the runner is meant to take (a go:, a loop:,
+    running): garden 003, made running, has the lines, garden 002, doing,
+    the contract line alone. palace reads the scan's file only where
+    ~/projects has `scan`: this one leaves the file as written. Stands
+    for 183's live check."""
+    work = bed.projects / "garden" / "work"
+    watering = work / "003-watering.md"
+    watering.write_text(watering.read_text().replace("status: waiting", "status: running"))
+    git(work.parent, "commit", "-qam", "garden 003: running")
+    git(work.parent, "push", "-q")
     scan = bed.projects / "scan"
     scan.write_text("#!/bin/sh\n:\n")
     scan.chmod(0o755)
-    bed.scan({"garden/work/002-compost.md": {"contract": CONTRACT}})
+    bed.scan({"garden/work/002-compost.md": {"contract": CONTRACT},
+              "garden/work/003-watering.md": {"contract": CONTRACT}})
     bed.start()
     panes = until(lambda: bed.panes(3), "palace, its preview and the strip")
     app = next(p for p, (left, top, *_) in panes.items() if left == 0 and top == 0)
 
-    def shown():
-        return "\n".join(bed.screen(p) for p in bed.panes())
+    line = "contract trigger ✗  prompt ?  check ✗  stop ✗"
+
+    def preview():
+        """The preview's screen while it shows a contract, else ''."""
+        return next((screen for p in bed.panes() if p != app and line in (screen := bed.screen(p))), "")
 
     until(lambda: "garden" in bed.screen(app), "the notes")
-    wanted = "contract trigger ✗  prompt ?  check ✗  stop ✗"
-    screen = ""
-    for _ in range(20):  # down the list to garden's 002; the preview follows each move a moment later
-        deadline = time.monotonic() + 1.5
-        while time.monotonic() < deadline and wanted not in (screen := shown()):
-            time.sleep(0.2)
-        if wanted in screen:
-            break
-        bed.tmux("send-keys", "-t", app, "Down")
-    assert wanted in screen, screen
-    assert "trigger  doing: no wait the scan can read" in screen and "prompt   no reach" in screen
+
+    def title(screen):
+        return next((row for row in screen.splitlines() if row.strip()), "")
+
+    seen = {}
+    for name in ("002-compost", "003-watering"):  # down the list; the preview follows each move a moment later
+        for _ in range(20):
+            deadline = time.monotonic() + 1.5
+            while time.monotonic() < deadline and name not in title(screen := preview()):
+                time.sleep(0.2)
+            if name in title(screen):
+                seen[name] = screen
+                break
+            bed.tmux("send-keys", "-t", app, "Down")
+    assert set(seen) == {"002-compost", "003-watering"}, seen
+    assert "trigger  doing: no wait" not in seen["002-compost"]  # doing: the line alone
+    assert "trigger  doing: no wait the scan can read" in seen["003-watering"] \
+        and "prompt   no reach" in seen["003-watering"]
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
 
@@ -509,6 +535,51 @@ def test_n_at_a_desks_offer_starts_a_new_session_instead_of_resuming(bed):
     second = started(bed, count, "the desk's new session")
     assert "--resume" not in second["argv"] and second["argv"][-2] == "--session-id"
     assert session_of(second) != session_of(first)
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def test_an_items_session_is_named_at_its_first_question_and_one_left_unasked_leaves_it_alone(bed):
+    """hill work/168: palace wrote an item's `session:` when its session started, so one opened
+    and left named an empty session over the item's last. garden 001 has no session: Ret alone
+    starts one that asks nothing and /exit ends it, and the item's file is as it was; a question
+    at the next offer starts another, whose UserPromptSubmit names it in the item."""
+    path = bed.projects / "garden" / "work" / "001-beds.md"
+    before = path.read_text()
+    bed.start()
+    app, strip = palace_up(bed)
+    command(bed, app, strip, "select garden/work/001-beds.md")
+
+    def joined(pane):  # Claude's pane is narrow: its lines wrap
+        return bed.tmux("capture-pane", "-p", "-J", "-t", pane)
+
+    def offered():
+        return wait(bed, lambda: next((p for p in bed.panes() if "Claude on garden 001" in joined(p)
+                                       and "Type a question" in joined(p)), None), "001's offer", timeout=20)
+
+    pane = offered()
+    count = len(bed.runs())
+    bed.tmux("send-keys", "-t", pane, "Enter")  # Ret alone: a session, no question
+    left = started(bed, count, "the session left unasked")
+    assert "--session-id" in left["argv"] and left["argv"][-2] == "--session-id"
+    wait(bed, lambda: of_hook(bed, left, "SessionStart"), "its start")
+    bed.tmux("send-keys", "-t", pane, "-l", "/exit")
+    bed.tmux("send-keys", "-t", pane, "Enter")
+    wait(bed, lambda: of_hook(bed, left, "SessionEnd"), "the session ended")
+    assert path.read_text() == before  # no `session:` naming a session that did nothing
+    wait(bed, lambda: "a key carries on" in joined(pane) or "Type a question" in joined(pane), "the pane after it")
+    if "a key carries on" in joined(pane):
+        bed.tmux("send-keys", "-t", pane, "Enter")
+
+    pane = offered()
+    count = len(bed.runs())
+    bed.tmux("send-keys", "-t", pane, "-l", "what now")
+    bed.tmux("send-keys", "-t", pane, "Enter")
+    asking = started(bed, count, "the session that asks")
+    wait(bed, lambda: of_hook(bed, asking, "Stop"), "its answer")
+    assert f"session: {session_of(asking)}" in path.read_text()
+    assert path.read_text().replace(f"session: {session_of(asking)}\n", "") == before  # nothing else changes
 
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
@@ -819,8 +890,19 @@ def test_go_all_with_a_project_ticked_gives_the_go_only_in_it(bed):
     assert bed.terminal.wait(20) == 0
 
 
-@pytest.mark.xfail(strict=True, reason="hill known-issues go-pane-ended-before-start: the go's session opens, then "
-                   "palace selects the note it was on and ends that session's pane")
+def claude_stays_on(bed, title):
+    """Claude's pane stays on `title`'s session once a go shows it: hill's
+    go-pane-ended-before-start was the list's rebuild for the go highlighting
+    the note it was on after the go's, whose pane came back 0.3 s later and
+    ended the new one (10 runs in 12 on 2026-12-04, hill work/186)."""
+    time.sleep(1)  # past CLAUDE_AFTER (0.3 s), when that pane came back
+    shown = [row.get("claude") for row in of(bed, "panes")]
+    assert title in shown and shown[-1] == title, shown
+
+
+@pytest.mark.xfail(strict=False, reason="hill known-issues work-go-lost-before-the-offer: the go typed before the "
+                   "offer is lost and started() presses Ret, so the session starts without `go` (1 run in 12 on "
+                   "2026-12-04); go-pane-ended-before-start, its xfail until then, fixed by hill work/186")
 def test_go_all_starts_the_session_of_the_item_it_claims(bed):
     """hill work/118: `:go all` claims a ready item `doing` and starts its session. Seen in
     hill work/152's scenario, on the code before it too: orchard 001's pane opens, a second
@@ -841,7 +923,89 @@ def test_go_all_starts_the_session_of_the_item_it_claims(bed):
     command(bed, app, strip, "go all")
     answer_yes(bed, strip, "Give the go to 1 item")
     run = started(bed, 0, "orchard's session started")
+    claude_stays_on(bed, "Claude on orchard 001-pruning")
     assert run["argv"][-1] == "go"
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def ask_go(bed, item, by="bed:phone"):
+    """A go asked of palace from outside its screen (hill work/186), written as a caller
+    such as parker's cards writes it, by the file format hill's docs/goes-asked.md gives:
+    under a hidden name, renamed in. Returns where palace's answer goes."""
+    folder = bed.home / ".local" / "state" / "palace" / "goes-asked"
+    folder.mkdir(parents=True, exist_ok=True)
+    now = time.gmtime()
+    rid = time.strftime("%Y%m%dT%H%M%S", now) + ".000000Z-bed001"
+    tmp = folder / f".{rid}.tmp"
+    tmp.write_text(json.dumps({"item": item, "by": by, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", now)}))
+    tmp.rename(folder / f"{rid}.json")
+    return folder / f"{rid}.answer"
+
+
+def last_answer(path):
+    """palace's answer at `path` once it is one of its last (given, refused, lapsed, failed)."""
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return got if got.get("state") in ("given", "refused", "lapsed", "failed") else None
+
+
+def ready_orchard(bed, runner=False):
+    """orchard 001 ready and yours, pushed; the scan names this machine the runner's with `runner`."""
+    where = "mac" if sys.platform == "darwin" else socket.gethostname().split(".")[0]
+    work = bed.projects / "orchard" / "work"
+    item(work, "001-pruning.md", "ready", "Winter pruning")
+    git(work.parent, "commit", "-qam", "orchard 001 ready")
+    git(work.parent, "push", "-q")
+    scan = bed.projects / "scan"  # palace shows the scan's marks only where the folder has one
+    scan.write_text("#!/bin/sh\n")
+    scan.chmod(0o755)
+    bed.scan({"orchard/work/001-pruning.md": {"status": "ready", "due": True, "turn": {
+        "who": "pierre", "why": "ready: waits for your go", "where": where}}})
+    if runner:
+        state = bed.home / ".local" / "state" / "work-scan.json"
+        state.write_text(json.dumps({**json.loads(state.read_text()), "runner_host": where}))
+    return work
+
+
+def test_a_go_asked_from_outside_starts_its_session_and_answers_how(bed):
+    """hill work/186: a request file in palace's state folder is a go, given as `:go ITEM`
+    gives one, asking nothing; off the runner's machine it is claimed `doing`, the commit
+    says who asked, its session starts with "go", and the answer beside the request says
+    given, by a session, with the id its hook gave, and Claude's pane stays on it. Before
+    hill work/186's fix, 3 runs in 7: claimed and committed, the pane ended within the second
+    (go-pane-ended-before-start), and after 60 s the answer said failed."""
+    work = ready_orchard(bed)
+    bed.start()
+    app, strip = palace_up(bed)
+    wait(bed, lambda: any("Type a question" in bed.screen(p) for p in bed.panes()), "palace settled: its start note's session offered")
+    answer = ask_go(bed, "orchard/work/001-pruning.md")
+    wait(bed, lambda: "go asked by bed:phone from" in git(work.parent, "log", "-1", "--format=%s"), "the claim committed")
+    assert "status: doing" in (work / "001-pruning.md").read_text()
+    got = wait(bed, lambda: last_answer(answer), "palace's answer to the request", timeout=80)
+    claude_stays_on(bed, "Claude on orchard 001-pruning")
+    assert (got["state"], got["how"]) == ("given", "session"), got
+    assert got.get("session") == session_of(bed.runs()[0])
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def test_a_go_asked_on_the_runners_machine_writes_go_for_the_runner_and_answers_how(bed):
+    """hill work/186: on the runner's machine a request for a ready item writes `go:` today,
+    as `:go` does there, starts no session, and the answer says given, for the runner."""
+    work = ready_orchard(bed, runner=True)
+    bed.start()
+    app, strip = palace_up(bed)
+    wait(bed, lambda: any("Type a question" in bed.screen(p) for p in bed.panes()), "palace settled: its start note's session offered")
+    answer = ask_go(bed, str(work / "001-pruning.md"))
+    got = wait(bed, lambda: last_answer(answer), "palace's answer to the request", timeout=30)
+    assert (got["state"], got["how"]) == ("given", "runner"), got
+    assert re.search(r"^go: \d{4}-\d\d-\d\d$", (work / "001-pruning.md").read_text(), re.M)
+    assert bed.runs() == []
 
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
@@ -919,6 +1083,45 @@ def test_the_top_line_says_a_go_is_claiming_while_its_push_takes_seconds(bed):
     assert bed.terminal.wait(20) == 0
 
 
+def test_a_go_typed_at_the_offer_says_ctrl_c_waits_and_a_ctrl_c_leaves_the_claim_whole(bed):
+    """hill work/172: "go" typed at the offer of an item waiting for its go claims it, and
+    its line says *Ctrl-C waits*; a Ctrl-C while garden's origin holds the push (6 s) says
+    *Still claiming*, and the claim lands all the same."""
+    where = "mac" if sys.platform == "darwin" else socket.gethostname().split(".")[0]
+    work = bed.projects / "garden" / "work"
+    item(work, "001-beds.md", "ready", "Raised beds")
+    git(work.parent, "commit", "-qam", "garden 001 ready")
+    git(work.parent, "push", "-q")
+    origin = bed.projects.parent.parent / "origins" / "garden.git"
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\ncat >/dev/null\nsleep 6\n")
+    hook.chmod(0o755)
+    scan = bed.projects / "scan"
+    scan.write_text("#!/bin/sh\n")
+    scan.chmod(0o755)
+    bed.scan({"garden/work/001-beds.md": {"status": "ready", "due": True,
+                                          "turn": {"who": "pierre", "why": "ready: waits for your go", "where": where}}})
+    bed.start()
+    app, strip = palace_up(bed)
+    command(bed, app, strip, "select garden/work/001-beds.md")
+
+    def joined(pane):  # Claude's pane is narrow: its lines wrap
+        return bed.tmux("capture-pane", "-p", "-J", "-t", pane)
+
+    pane = wait(bed, lambda: next((p for p in bed.panes() if "Claude on garden 001" in joined(p)
+                                   and "Type a question" in joined(p)), None), "001's offer", timeout=20)
+    bed.tmux("send-keys", "-t", pane, "-l", "go")
+    bed.tmux("send-keys", "-t", pane, "Enter")
+    wait(bed, lambda: "Ctrl-C waits" in joined(pane), "the claim's line says Ctrl-C waits")
+    assert "status: ready" in git(origin, "show", "main:work/001-beds.md")  # said while the push is held
+    bed.tmux("send-keys", "-t", pane, "C-c")
+    wait(bed, lambda: "Still claiming" in joined(pane), "a Ctrl-C answered")
+    wait(bed, lambda: "status: doing" in git(origin, "show", "main:work/001-beds.md"), "garden 001 claimed", timeout=30)
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
 def test_the_top_line_counts_the_done_items_hidden_and_a_click_shows_them(bed):
     """hill work/165: with List → Hide done items at now, garden's done item leaves the list
     and the top line says *1 done hidden*; a click on the words shows just it, as a filter.
@@ -962,6 +1165,14 @@ def test_a_look_saved_in_an_items_folder_shows_in_palaces_list_and_preview(bed, 
     app = next(p for p, (left, top, *_) in panes.items() if left == 0 and top == 0)
     until(lambda: "garden" in bed.screen(app), "the notes")
     bed.look("look-start")
+    # Its folder comes into the list with it, closed as any folder that comes from outside
+    # (hill work/181): a click on the folder's line opens it.
+    until(lambda: "002/" in bed.screen(app), "the look's folder in the list")
+    assert "look-start" not in bed.screen(app)
+    left, top = bed.panes()[app][:2]
+    rows = bed.screen(app).splitlines()
+    y = next(i for i, row in enumerate(rows) if "002/" in row)
+    bed.click(left + rows[y].index("002/") + 1, top + y)
     until(lambda: "look-start" in bed.screen(app), "the look in the list")
 
     def beside():
@@ -1067,16 +1278,98 @@ def test_the_overview_draws_an_unread_digests_reset_rows_first(bed):
     assert bed.terminal.wait(20) == 0
 
 
+def test_no_tip_comes_unasked_as_the_panel_opens_and_alt_c_asks_one(bed):
+    """hill-ops work/058: with Hill → Claude's tips at its default, only when asked, the panel
+    opening at start asks Claude for nothing and its tip line offers one on Alt-c; Alt-c in the
+    panel asks the stand-in for Claude, whose tip shows. Stands for 058's live check."""
+    bed.env["FAKE_TIP"] = '{"tip": "Press m for the map"}'
+    (bed.home / ".config" / "hill" / "settings.json").write_text('{"open_at_start": true}')  # the panel at start
+    bed.start()
+    app, strip = palace_up(bed)
+    until(lambda: (bed.panes().get(strip) or (0,) * 5)[3] > 1 and "Overview" in bed.screen(strip), "the panel open")
+    time.sleep(3)  # as long as a served tip took to be asked
+    asked = lambda: [json.loads(line) for line in bed.agent_log.read_text().splitlines()] if bed.agent_log.exists() else []
+    prompts = lambda: [m["params"]["prompt"][0]["text"] for m in asked() if m.get("method") == "session/prompt"]
+    assert prompts() == []
+    until(lambda: "A tip from Claude" in bed.screen(strip), "the tip line's offer")
+    bed.tmux("send-keys", "-t", strip, "M-c")
+    until(lambda: "Press m for the map" in bed.screen(strip), "the tip asked and shown", timeout=30)
+    assert len(prompts()) == 1 and prompts()[0].startswith("Tip, asked")
+    bed.tmux("send-keys", "-t", strip, "Escape")
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def test_a_replica_row_picked_leaves_its_group_up_and_replica_brings_back_every_row(bed):
+    """hill work/171: a click on a row of replica's group selects its item, and the group stays
+    up, unread; only its heading reads it. `:replica` then shows the last report read again,
+    every row, past the 8 the group shows. Stands for 171's live check."""
+    (bed.projects / "scan").write_text("#!/bin/sh\n")  # palace reads replica only where the folder has one
+    (bed.projects / "scan").chmod(0o755)
+    bed.scan({})
+    state = bed.home / ".local" / "state"
+    (state / "replica").mkdir(parents=True)
+    report = {"id": "r-20261201T090000Z", "at": "2026-12-01T09:00:00Z",
+              "items": [{"path": "garden/work/001-beds.md", "who": "pierre", "why": "raised beds want you"}],
+              "stuck": [{"repo": f"repo{n}", "note": "fetch failed"} for n in range(9)]}
+    (state / "replica" / "reports.jsonl").write_text(json.dumps(report) + "\n")
+    (state / "palace").mkdir(parents=True, exist_ok=True)
+    (state / "palace" / "replica.json").write_text(json.dumps({"read": "r-20261130T000000Z"}))  # the report unread
+    (bed.home / ".config" / "hill" / "settings.json").write_text('{"open_at_start": true}')  # on the Overview
+    bed.start()
+    app, strip = palace_up(bed)
+    until(lambda: "raised beds want you" in bed.screen(strip), "replica's group in the Overview")
+    assert "repo8" not in bed.screen(strip)  # the 10th row is past the 8
+    left, top = bed.panes()[strip][:2]
+    rows = bed.screen(strip).splitlines()
+    y = next(n for n, row in enumerate(rows) if "raised beds want you" in row)
+    bed.click(left + rows[y].index("raised beds"), top + y)  # the panel's cursor on the row
+    until(lambda: "From replica's report" in bed.screen(strip), "the row under the cursor")
+    os.write(bed.terminal.fd, b"\r")  # the pick
+    until(lambda: any(e.get("action") in ("pick_replica_row", "read_replica_report") for e in of(bed, "used")),
+          "the row picked")
+    time.sleep(1)
+    assert "◆ replica" in bed.screen(strip) and "raised beds want you" in bed.screen(strip)  # the group stays
+    assert json.loads((state / "palace" / "replica.json").read_text())["read"] == "r-20261130T000000Z"
+
+    rows = bed.screen(strip).splitlines()
+    y = next(n for n, row in enumerate(rows) if "◆ replica" in row)
+    bed.click(left + rows[y].index("◆ replica") + 2, top + y)  # the panel's cursor on the heading
+    until(lambda: "Picking this line marks them read" in bed.screen(strip), "the heading under the cursor")
+    os.write(bed.terminal.fd, b"\r")  # the pick
+    until(lambda: "◆ replica" not in bed.screen(strip), "the group read and gone")
+    until(lambda: json.loads((state / "palace" / "replica.json").read_text())["read"] == report["id"], "the read mark")
+
+    bed.tmux("send-keys", "-t", strip, "Escape")
+    command(bed, app, strip, "replica")
+    until(lambda: (bed.panes() or {}).get(strip, (0,) * 5)[3] == 1, "the strip back on its row")
+    time.sleep(0.5)
+    bed.tmux("send-keys", "-t", app, "M-c")  # the panel, on its line
+    until(lambda: (bed.panes().get(strip) or (0,) * 5)[3:] > (1, 0) and "Overview" in bed.screen(strip),
+          "the panel open, focused")
+    for key in ("Up", "BTab"):  # up to the settings, and the group before them: the Overview
+        bed.tmux("send-keys", "-t", strip, key)
+        time.sleep(0.3)
+    until(lambda: "◆ replica 10:00, read:" in bed.screen(strip), "the last report read, back")
+    # The heading's help counts what isn't drawn; it showed "… 2 more" before the read, none now.
+    assert "with every row" in bed.screen(strip) and "more" not in bed.screen(strip)
+    bed.tmux("send-keys", "-t", strip, "Escape")
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
 GLYPHS = {"open": "○", "ready": "▶", "waiting": "□", "running": "◐", "to commit": "✚", "to push": "↑", "done": "✓"}
 """Each status's glyph, as palace draws it (hill work/162)."""
 
 
-def test_each_status_draws_a_glyph_of_its_own_in_the_list_and_the_overview(bed):
+@pytest.mark.parametrize("theme", ["textual-dark", "textual-light"])
+def test_each_status_draws_a_glyph_of_its_own_in_the_list_and_the_overview(bed, theme):
     """hill work/162: a work item's status reads from its glyph's shape, in its colour,
     not a dot's colour alone, in palace's list and in the Overview, and a sample's is
     ◌. garden holds an item of each status; done ones by git: one pushed, one committed
     not pushed, one changed not committed. Stands for 162's live check; with BED_LOOKS
-    set, the window's look is saved as look-glyphs.ans."""
+    set, the window's look is saved as look-glyphs.ans. hill work/170: the same in
+    textual-light, whose look is look-light-palette.ans, for Pierre's eyes on its shades."""
     today = time.strftime("%Y-%m-%d")
     work = bed.projects / "garden" / "work"
     for name, status, title in [("004-seed.md", "ready", "Seed order"), ("005-rain.md", "running", "Rain gauge"),
@@ -1096,6 +1389,9 @@ def test_each_status_draws_a_glyph_of_its_own_in_the_list_and_the_overview(bed):
     path.write_text(path.read_text() + "More.\n")
     git(garden, "commit", "-qam", "more on the path")
     (bed.home / ".config" / "hill" / "settings.json").write_text('{"open_at_start": true}')  # on the Overview
+    if theme != "textual-dark":
+        (bed.home / ".config" / "palace").mkdir(parents=True, exist_ok=True)
+        (bed.home / ".config" / "palace" / "settings.json").write_text(json.dumps({"theme": theme}))
     bed.start()
     app, strip = palace_up(bed)
     wanted = {"001-beds": "open", "003-watering": "waiting", "004-seed": "ready", "005-rain": "running",
@@ -1114,8 +1410,15 @@ def test_each_status_draws_a_glyph_of_its_own_in_the_list_and_the_overview(bed):
                   "the items in the Overview")
     for name in ("001-beds", "003-watering", "004-seed", "005-rain"):  # what's in progress
         assert drawn(shown, name) == GLYPHS[wanted[name]], shown
+    if theme != "textual-dark":  # hill work/170: the preview of a waiting item, the list focused, its cursor on it
+        bed.tmux("send-keys", "-t", strip, "Escape")
+        command(bed, app, strip, "select garden/work/003-watering.md")
+        until(lambda: "waiting · next" in "".join(bed.screen(p) for p in bed.panes()), "the preview's waiting · next")
+        bed.tmux("select-pane", "-t", app)
+        until(lambda: bed.panes()[app][4] == 1, "the list focused")
+        time.sleep(0.5)
     if os.environ.get("BED_LOOKS"):
-        bed.look("look-glyphs")
+        bed.look("look-glyphs" if theme == "textual-dark" else "look-light-palette")
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
 
@@ -1276,3 +1579,219 @@ def test_a_select_in_a_sessions_command_file_selects_its_item_and_leaves_claudes
     # A run of uses is written once the next event comes: read after quitting.
     assert [(r["action"], r["by"], r["part"]) for r in of(bed, "used") if r["action"] == "select"] == [
         ("select", "click", "Claude")]
+
+
+def test_a_click_on_a_timed_decide_in_the_preview_and_a_yes_rule_it_with_its_option(bed):
+    """hill work/179: garden 003's Before holds a timed Decide; its preview shows *rule: gravel*
+    above the note, a click asks, and Ret rules it: the item's file, committed and pushed, holds
+    the Decided line as yours, its question kept. Stands for 179's live check."""
+    work = bed.projects / "garden" / "work"
+    (work / "003-paths.md").write_text(
+        "---\nstatus: waiting\nsince: 2026-11-01\ncreated: 2026-11-01\nnext: Lay the paths.\n---\n# Paths\n\n"
+        "## Goal\nPaths between the beds.\n\n## Before\n"
+        "- [ ] Decide: (auto-pick at 2099-01-01T00:00Z: gravel) Gravel or bark?\n\n## Notes\n\n## Done when\n")
+    git(work.parent, "add", ".")
+    git(work.parent, "commit", "-qm", "garden 003: a timed Decide")
+    git(work.parent, "push", "-q")
+    bed.start()
+    app, strip = palace_up(bed)
+    command(bed, app, strip, "select garden 003")
+    chip = "rule: gravel"
+    pane = wait(bed, lambda: next((p for p in bed.panes() if chip in bed.screen(p)), None), "the preview's rule chip")
+    left, top = bed.panes()[pane][:2]
+    rows = bed.screen(pane).splitlines()
+    y = next(i for i, row in enumerate(rows) if chip in row)
+    bed.click(left + rows[y].index(chip) + 2, top + y)
+    answer_yes(bed, strip, "Rule 003-paths's timed Decide now with “gravel”?")
+    ruled = (f'- [x] Decided {time.strftime("%Y-%m-%d")}: gravel (Pierre: "by click in palace"; '
+             'recommended: gravel) Gravel or bark?')
+    origin = bed.projects.parent.parent / "origins" / "garden.git"
+    wait(bed, lambda: ruled in git(origin, "show", "main:work/003-paths.md"), "the ruling pushed", timeout=20)
+    assert ruled in (work / "003-paths.md").read_text()
+    assert "status: waiting" in (work / "003-paths.md").read_text()  # as the runner's tick leaves it
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+    # A run of uses is written once the next event comes: read after quitting.
+    assert [(r["by"], r["part"]) for r in of(bed, "used") if r["action"] == "decide_pick"] == [("click", "Preview")]
+
+
+def test_a_click_on_a_stuck_repos_chip_and_a_yes_merge_origin_in_and_push_it(bed):
+    """hill work/169: sync's state file says garden has been stuck 5 runs (`1 to pull`, its clone
+    a commit apart from its origin both ways); palace's top line starts with *⚠ garden stuck ×5*,
+    a click asks, and Ret runs the real integrate, then the push: origin holds
+    the clone's commit and the clone origin's. Stands for 169's live check."""
+    garden = bed.projects / "garden"
+    origin = bed.projects.parent.parent / "origins" / "garden.git"
+    other = bed.home / "other"
+    git(bed.home, "clone", "-q", str(origin), str(other))
+    (other / "from-origin.md").write_text("from the other machine\n")
+    git(other, "add", ".")
+    git(other, "commit", "-qm", "from origin")
+    git(other, "push", "-q")
+    (garden / "from-here.md").write_text("from this machine\n")
+    git(garden, "add", "from-here.md")
+    git(garden, "commit", "-qm", "from here")
+    python = bed.home / ".pyenv" / "versions" / "3.13.7" / "bin"  # integrate's interpreter, named
+    python.mkdir(parents=True)
+    (python / "python3").symlink_to(sys.executable)
+    host = "mac" if sys.platform == "darwin" else socket.gethostname().split(".")[0]
+    state = bed.home / ".local" / "state"
+    state.mkdir(parents=True, exist_ok=True)
+    (state / "projects-sync.json").write_text(json.dumps({
+        "synced": time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime()), "host": host, "pull": True,
+        "notes": [], "stuck": [{"repo": "garden", "note": "1 to pull", "ticks": 5,
+                                "since": "2026-12-01T09:00Z", "host": host}]}))
+    bed.start()
+    app, strip = palace_up(bed)
+    chip = "⚠ garden stuck ×5"
+    first = lambda: bed.screen(app).splitlines()[0].strip()
+    try:
+        wait(bed, lambda: first().startswith(chip), "the stuck chip first in palace's top line")
+    except AssertionError:  # the red run: its look is the old line's, then the assert fails
+        pass
+    bed.look("look-stuck-chip")
+    assert first().startswith(chip), first()
+    left, top = bed.panes()[app][:2]
+    rows = bed.screen(app).splitlines()
+    y = 0
+    bed.click(left + rows[y].index(chip) + 2, top + y)
+    answer_yes(bed, strip, f"Merge origin into garden on {host} and push?")
+    wait(bed, lambda: "from here" in git(origin, "log", "--format=%s", "main"), "the clone's commit pushed",
+         timeout=30)
+    assert (garden / "from-origin.md").is_file()
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+    assert [r["by"] for r in of(bed, "used") if r["action"] == "sync_fix(0)"] == ["click"]
+
+
+def test_a_folder_made_outside_palace_comes_into_the_list_closed(bed):
+    """hill work/181 (Pierre, 2026-12-02): a change made outside palace moves one line of the
+    list, not a folder's worth. A folder that comes after palace's first read arrives closed,
+    its notes and folders out of sight; a note added to a folder already open shows at once."""
+    bed.start()
+    app, strip = palace_up(bed)
+    wait(bed, lambda: "001-beds" in bed.screen(app), "the list: garden's items")
+    garden = bed.projects / "garden"
+    (garden / "plans" / "later").mkdir(parents=True)
+    (garden / "plans" / "Zinnia.md").write_text("# Zinnia\n")
+    (garden / "plans" / "later" / "Quince.md").write_text("# Quince\n")
+    (garden / "Yarrow.md").write_text("# Yarrow\n")
+    wait(bed, lambda: "plans/" in bed.screen(app) and "Yarrow" in bed.screen(app),
+         "the folder and the note made outside, in the list")
+    screen = bed.screen(app)
+    assert "Zinnia" not in screen and "Quince" not in screen and "later/" not in screen  # closed
+    assert "001-beds" in screen  # garden/ and its work/ stay open, as they were
+
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def _bold_at(row, words):
+    """Whether `words` in a `capture-pane -e` row are drawn bold: the SGR codes before them, in order."""
+    bold = False
+    for params in re.findall(r"\x1b\[([0-9;:]*)m", row[:row.index(words)]):
+        codes = (params or "0").split(";")
+        while codes:
+            code = codes.pop(0)
+            if code in ("38", "48", "58"):  # a colour's own numbers follow: 5;n or 2;r;g;b
+                del codes[:{"5": 2, "2": 4}.get(codes[0] if codes else "", 0)]
+            else:
+                bold = True if code == "1" else False if code in ("0", "22", "") else bold
+    return bold
+
+
+def test_beside_the_overview_lines_help_shows_whole_atop_claudes_side(bed):
+    """hill work/182: with Claude beside the panel's settings (a window 200 by 60, Pierre's
+    height, so the strip, right of palace's list, is past 100 columns, and half of Claude's
+    side holds the help), the selected Overview line's help shows on the
+    top row of Claude's side, above its tip line, and whole: garden 002's `next:`, as long as the
+    median open item's help (about 345 characters), ends in "turn it again", which the three
+    rows under the lines cut. Stands for 182's live check; with BED_LOOKS set, the window's look
+    is look-overview-help.ans.
+
+    hill work/185: the help reads in parts, a row each: how the item stands (*In progress.*) on
+    the top row, and *Next:* starting the row under it, both in bold (the second pass, after
+    Pierre's "a bit flat"). Stands for 185's live check too, its look look-help-bold.ans."""
+    work = bed.projects / "garden" / "work"
+    path = work / "002-compost.md"
+    path.write_text(path.read_text().replace(
+        "next: Next.", "next: Build the second bin from the pallets by the shed, three sides and a front of loose "
+        "boards, turn the first one over with the fork from the top down so the dry edges go in the middle, water it "
+        "where it is dry, cover it, and write down how warm it gets in the middle after a week and after two, so "
+        "that the next round knows when to turn it again."))
+    git(work.parent, "commit", "-qam", "002's next step")
+    git(work.parent, "push", "-q")
+    bed.start(cols=200, rows=60)
+    app, strip = palace_up(bed)
+    wait(bed, lambda: any("Type a question" in bed.screen(p) for p in bed.panes()), "palace settled: its start note's session offered")
+
+    bed.tmux("send-keys", "-t", app, "M-c")  # the panel, on its line
+    wait(bed, lambda: (bed.panes().get(strip) or (0,) * 5)[3:] > (1, 0) and "Overview" in bed.screen(strip),
+         "the panel open, focused")
+    for key in ("Up", "BTab"):  # up to the settings, and the group before them: the Overview
+        bed.tmux("send-keys", "-t", strip, key)
+        time.sleep(0.3)
+    wait(bed, lambda: "002-compost" in bed.screen(strip), "the Overview shown")
+    for _ in range(8):  # down to garden 002's line, whose help starts with what it is
+        if "the pallets" in bed.screen(strip):
+            break
+        bed.tmux("send-keys", "-t", strip, "Down")
+        time.sleep(0.4)
+    wait(bed, lambda: "the pallets" in bed.screen(strip), "002's help shown")
+    time.sleep(0.5)
+    if os.environ.get("BED_LOOKS"):
+        bed.look("look-overview-help")
+        bed.look("look-help-bold")
+    rows = bed.screen(strip).splitlines()
+    assert bed.panes()[strip][2] >= 100  # the panel's BESIDE_MIN: what puts Claude beside
+    half = bed.panes()[strip][2] // 2
+    helped = [y for y, row in enumerate(rows) if "the pallets" in row or "again." in row]
+    tip = next(y for y, row in enumerate(rows) if "✦" in row)
+    side = " ".join(" ".join(row[half:].strip(" │") for row in rows).split())  # Claude's side, its rows run on
+    assert "to turn it again." in side, "\n".join(rows)  # whole, not cut
+    assert all(rows[y].index("the pallets" if "the pallets" in rows[y] else "again.") >= half for y in helped), \
+        "\n".join(rows)  # on Claude's side
+    assert max(helped) < tip, "\n".join(rows)  # above its tip line
+    assert "In progress." in rows[1], "\n".join(rows)  # on the top row, under the panel's border
+    # In parts (hill work/185): Next: starts the row under how the item stands, at the side's left.
+    assert "Next:" not in rows[1] and "Next: Build the second bin" in rows[2], "\n".join(rows)
+    assert rows[2][:rows[2].index("Next: Build")].rstrip().endswith("│"), "\n".join(rows)
+    styled = bed.tmux("capture-pane", "-p", "-e", "-t", strip).splitlines()
+    assert _bold_at(styled[1], "In progress.") and _bold_at(styled[2], "Next:"), "\n".join(rows)  # read first
+    assert not _bold_at(styled[2], "Build the second bin"), "\n".join(rows)  # the step itself plain
+
+    bed.tmux("send-keys", "-t", strip, "Escape")
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def test_on_a_phone_from_a_bare_path_claude_is_found_where_npm_put_it(bed):
+    """hill-ops work/060: palace launched as the phone's mosh launched it on 2026-11-16, 61
+    columns wide and from a bare PATH, without ~/.local/bin, where npm put claude-agent-acp:
+    `,` then Alt-c asks the agent hill-ops found there, whose tip shows. Before, it said
+    "Claude needs claude-agent-acp, which can't start". Stands for 060's live check."""
+    import shutil
+    from bed import HILL_PYTHON
+    folders = [str(HILL_PYTHON.parent), *{str(Path(shutil.which(c)).parent) for c in ("tmux", "git")}, "/usr/bin", "/bin"]
+    if any(os.access(Path(f) / "claude-agent-acp", os.X_OK) for f in folders):
+        pytest.skip("claude-agent-acp is in a folder this PATH needs")
+    agent = bed.home / ".local" / "bin" / "claude-agent-acp"  # the stand-in, where npm's prefix puts it
+    agent.parent.mkdir(parents=True)
+    agent.write_text(f"#!/bin/sh\nexec {sys.executable} {Path(__file__).with_name('fake_agent.py')}\n")
+    agent.chmod(0o755)
+    bed.env.pop("HILL_CLAUDE_AGENT")
+    bed.env["PATH"] = os.pathsep.join(dict.fromkeys(folders))
+    bed.env["FAKE_TIP"] = '{"tip": "Press m for the map"}'
+    bed.start(cols=61, rows=29)
+    app, strip = palace_up(bed)
+    bed.tmux("send-keys", "-t", app, ",")  # the settings, as the phone opened them on 2026-11-16
+    until(lambda: "A tip from Claude" in bed.screen(strip), "the panel's tip line")
+    bed.tmux("send-keys", "-t", strip, "M-c")
+    until(lambda: "Press m for the map" in bed.screen(strip) or "Claude needs" in bed.screen(strip), "the tip, or a problem", timeout=30)
+    bed.look("claude-found-bare-path-61")
+    assert "Press m for the map" in bed.screen(strip)
+    bed.tmux("send-keys", "-t", strip, "Escape")
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0

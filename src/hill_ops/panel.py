@@ -50,6 +50,7 @@ from .claude import (
     Answer, Context, Draft, Making, closing_prompt, command, keep_reply, meta, parse_answer, parse_tip, question_prompt,
     replies_path, shown, tip_prompt,
 )
+from .claude import problem as claude_problem
 from .events import SETTING as EVENT_LOG_KEY
 from .events import (
     EventLog, command_words, is_on, setting_words, settings_words, used_refused, used_words, version_words,
@@ -101,8 +102,10 @@ TIPS = Setting(
     ("claude_tips",), "Claude's tips",
     "When Claude offers tips: always in the panel, and once a session on the strip's line; only when asked; "
     "or never. Questions work either way.",
-    ["once a session", "on Alt-c", "off"], "once a session", names={"once a session": "always", "on Alt-c": "only when asked"},
+    ["once a session", "on Alt-c", "off"], "on Alt-c", names={"once a session": "always", "on Alt-c": "only when asked"},
 )
+"""Only when asked by default: 2 of 143 tips offered unasked were taken, on both machines over
+a month, and hill's hints name the keys most of them offered (work/058)."""
 MODEL = Setting(
     ("claude_model",), "Claude's model", "The model for Claude in the strip: sonnet, the faster haiku, or opus.",
     ["sonnet", "haiku", "opus"], "sonnet",
@@ -298,18 +301,24 @@ def overview_entries(overview: dict) -> list[Entry]:
             label = line.get("label")
             entries.append(Entry("", separator=True, label=label if isinstance(label, str) else ""))
             continue
-        text = Text()
-        spans = line.get("text")
-        for span in [[spans]] if isinstance(spans, str) else spans if isinstance(spans, list) else []:
-            if not (isinstance(span, list) and span and isinstance(span[0], str)):
-                continue
-            try:
-                style = Style.parse(str(span[1])) if len(span) > 1 and span[1] else ""
-            except StyleSyntaxError:
-                style = ""
-            text.append(span[0], style=style)
-        entries.append(Entry(text, str(line.get("help") or ""), str(line.get("id") or "")))
+        entries.append(Entry(_spans(line.get("text")), _spans(line.get("help")), str(line.get("id") or "")))
     return entries
+
+
+def _spans(value) -> Text:
+    """An overview line's text or help, a string or `[text, style]` spans in
+    Rich's styles, as Rich Text; a span that isn't one, or a style that
+    doesn't parse, is left out or plain."""
+    text = Text()
+    for span in [[value]] if isinstance(value, str) else value if isinstance(value, list) else []:
+        if not (isinstance(span, list) and span and isinstance(span[0], str)):
+            continue
+        try:
+            style = Style.parse(str(span[1])) if len(span) > 1 and span[1] else ""
+        except StyleSyntaxError:
+            style = ""
+        text.append(span[0], style=style)
+    return text
 
 
 def help_sections(peer: Peer | AppDocs | None) -> list[tuple[str, list[tuple[str, str]]]]:
@@ -1644,7 +1653,7 @@ class Panel(App):
         try:
             reply = await asyncio.wait_for(self.claude().ask(prompt, grew), ANSWER_WAIT)
         except (AgentError, TimeoutError) as e:
-            problem = str(e) if isinstance(e, AgentError) else "Claude took too long to answer"
+            problem = claude_problem(e) if isinstance(e, AgentError) else "Claude took too long to answer"
             self.record("problem", text=problem)
             said.who, said.text, said.waiting = "hill", problem, False
         else:
@@ -1908,7 +1917,7 @@ class Panel(App):
             try:
                 reply = await asyncio.wait_for(self.claude().ask(prompt), TIP_WAIT)
             except (AgentError, TimeoutError) as e:
-                said = self.tip_problem = str(e) if isinstance(e, AgentError) else "Claude took too long for a tip"
+                said = self.tip_problem = claude_problem(e) if isinstance(e, AgentError) else "Claude took too long for a tip"
                 if unasked and self.panel() is None:
                     self.note(said)  # the strip's line
                 else:

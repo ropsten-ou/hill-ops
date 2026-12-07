@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.11"
 
 [manifest]
@@ -13,7 +13,7 @@ members = [
 
 [[package]]
 name = "acp-client"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "packages/acp-client" }
 
 [[package]]
@@ -32,7 +32,7 @@ source = { editable = "packages/hill-client" }
 
 [[package]]
 name = "hill-ops"
-version = "0.1.4"
+version = "0.1.5"
 source = { editable = "." }
 dependencies = [
     { name = "acp-client" },
@@ -193,7 +193,7 @@ wheels = [
 
 [[package]]
 name = "settings-panel"
-version = "0.1.2"
+version = "0.1.3"
 source = { editable = "packages/settings-panel" }
 dependencies = [
     { name = "keyline" },

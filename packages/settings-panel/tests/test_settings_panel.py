@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import pytest
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.widgets import Input, Static
 
@@ -342,6 +343,53 @@ def pick(files, entries, *keys, then=None, selected=""):
 LINES = [Entry("first line", "about the first", "a"), Entry("second line", "", "b"), Entry("third line", "about the third", "c")]
 
 
+def test_the_description_keeps_its_parts_on_rows_beside_and_runs_them_on_under(files):
+    """hill work/185: a line's help may come in parts, a line break between them. Beside
+    (`#aside`) each part starts a row; under the settings (`#help`, three rows) they run on,
+    a space between. A setting's where and default are a part of their own: a row beside, two
+    spaces on under, as before."""
+    seen = {}
+
+    async def go():
+        app = WithListing(files, [Entry("first line", "How it stands.\nNext: the step", "a")])
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.pause()
+            screen = app.screen
+            seen["line"] = [str(screen.query_one(place).render()) for place in ("#help", "#aside")]
+            await screen.action_select_group(1)
+            await pilot.pause()
+            setting = screen.setting
+            seen["parts"] = setting.help, f"{screen.group.where} · default {setting.show(setting.default)}"
+            seen["setting"] = [str(screen.query_one(place).render()) for place in ("#help", "#aside")]
+            screen.show_help("Saved.")
+            seen["noted"] = [str(screen.query_one(place).render()) for place in ("#help", "#aside")]
+
+    asyncio.run(go())
+    assert seen["line"] == ["How it stands. Next: the step", "How it stands.\nNext: the step"]
+    help, where = seen["parts"]
+    assert help and seen["setting"] == [f"{help}  {where}", f"{help}\n{where}"]
+    assert seen["noted"] == [f"{help}  Saved.", f"{help}\nSaved."]
+
+
+def test_a_lines_help_in_rich_text_keeps_its_styles_beside_and_under(files):
+    """hill work/185: an Entry's help may be Rich Text, its parts in bold where the app wants
+    them read first; both places keep the styles, beside a row each, under run on."""
+    seen = {}
+
+    async def go():
+        help = Text.assemble(("Waits for your answer.", "bold"), "\n", ("Next: ", "bold"), "the step")
+        app = WithListing(files, [Entry("first line", help, "a")])
+        async with app.run_test(size=(100, 36)) as pilot:
+            await pilot.pause()
+            for place in ("#help", "#aside"):
+                shown = app.screen.query_one(place).content
+                seen[place] = shown.plain, [(shown.plain[s.start:s.end], str(s.style)) for s in shown.spans]
+
+    asyncio.run(go())
+    assert seen["#aside"] == ("Waits for your answer.\nNext: the step", [("Waits for your answer.", "bold"), ("Next: ", "bold")])
+    assert seen["#help"] == ("Waits for your answer. Next: the step", [("Waits for your answer.", "bold"), ("Next: ", "bold")])
+
+
 def test_a_listing_picks_its_lines(files):
     result = pick(files, LINES, "down", "enter")
     assert result["picked"] == ["b"]
@@ -662,3 +710,52 @@ def test_a_click_acts_on_the_line_it_was_pressed_on(files):
 
     _listing(files, LINES, body)
     assert seen["selected"] == "b" and seen["moved"] == ["b"]
+
+
+def described_at(files, size, *keys):
+    """Run Beside at `size`, press `keys`, and report the selected setting's
+    help and each widget showing it: its id, region, and whether it is in
+    what's beside the settings."""
+    result = {}
+
+    async def go():
+        app = Demo(files, True, None, Beside)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            for key in keys:
+                await pilot.press(key)
+                await pilot.pause()
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            screen = app.screen
+            side = screen.query_one("#side")
+            result["help"] = screen.setting.help
+            result["shown"] = [
+                (w.id, tuple(w.region), side in w.ancestors)
+                for w in screen.query(Static)
+                if w.region.height and screen.setting.help and screen.setting.help[:20] in str(w.render())
+            ]
+            result["ask"] = tuple(screen.query_one("#ask").region)
+            result["side"] = tuple(side.region)
+
+    asyncio.run(go())
+    return result
+
+
+def test_beside_the_description_goes_atop_whats_beside(files):
+    """Beside, the selected setting's help shows once, on the top row of what's
+    beside the settings, however little is under it (hill work/182); under,
+    once, under the settings as before."""
+    result = described_at(files, (120, 24))
+    assert result["help"]
+    [(_, region, in_side)] = result["shown"]
+    assert in_side and region[0] == 120 - 40 and region[1] == result["side"][1] < result["ask"][1]
+    result = described_at(files, (99, 24))
+    [(name, region, in_side)] = result["shown"]
+    assert name == "help" and not in_side and region[1] < result["ask"][1]
+
+
+def test_beside_the_description_follows_the_selection(files):
+    first = described_at(files, (120, 24))["help"]
+    moved = described_at(files, (120, 24), "right")
+    assert moved["help"] != first and [s[2] for s in moved["shown"]] == [True]

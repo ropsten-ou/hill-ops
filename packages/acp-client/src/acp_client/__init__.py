@@ -138,7 +138,7 @@ class Agent:
         try:
             self.process = await asyncio.create_subprocess_exec(
                 *self.command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=LINE_LIMIT, cwd=self.cwd, env=_outside_hill(),
+                stderr=asyncio.subprocess.DEVNULL, limit=LINE_LIMIT, cwd=self.cwd, env=_outside_hill(self.command[0]),
             )
         except OSError as e:
             raise AgentError(f"Claude needs {Path(self.command[0]).name}, which can't start") from e
@@ -253,11 +253,18 @@ class Agent:
             pass  # it has gone
 
 
-def _outside_hill() -> dict[str, str]:
+def _outside_hill(program: str) -> dict[str, str]:
     """The agent's environment: the app's, without $HILL_SOCKET. Whatever
     the agent runs, such as palace or its tests, would otherwise join the
-    hill-ops the app runs in, and its hello would take that hill-ops's panes over."""
-    return {name: value for name, value in os.environ.items() if name != "HILL_SOCKET"}
+    hill-ops the app runs in, and its hello would take that hill-ops's panes over.
+    An agent named by its path has its own folder first on PATH, so a
+    `#!/usr/bin/env node` script finds the node installed beside it (nvm's)
+    from a PATH without it: the phone's mosh, systemd."""
+    env = {name: value for name, value in os.environ.items() if name != "HILL_SOCKET"}
+    if os.sep in program:
+        folder = str(Path(program).parent)
+        env["PATH"] = os.pathsep.join([folder, *(d for d in env.get("PATH", "").split(os.pathsep) if d and d != folder)])
+    return env
 
 
 def _describe(error: Any) -> str:

@@ -75,7 +75,13 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
 - **Beside the settings:** `beside(columns)` puts what `compose_under()`
   yields on the right of the settings instead, `columns` wide, both at the
   panel's full height, with a border between them; `beside(None)` puts it
-  under them again. Under 100 columns of panel it goes under them
+  under them again. Beside them, the description of the selected setting
+  or line, with any note, goes on the top row of that side, above its
+  widgets whatever they show, up to half its height, where under the settings it has three rows
+  (hill work/182). A line's `help`, a string or Rich Text whose styles it
+  keeps, may come in parts, a line break between them: there each part starts a row, and so does the note, or where a
+  setting is saved and its default; under the settings they run on, as
+  before (hill work/185). Under 100 columns of panel it goes under them
   anyway, and each side keeps at least 24 columns.
   `side_columns` is the width asked for, and `is_beside` whether it's
   beside them now. → in a Listing, or from a row's last tile, goes to
@@ -88,7 +94,7 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
   selected="")`. Each line
   is an `Entry(text, help="", id="", separator=False, label="")`, its text a string
   or Rich Text; the description under the list is the selected line's
-  `help`, or `where`. A `separator` is a rule across the list's width,
+  `help`, a string or Rich Text too, or `where`. A `separator` is a rule across the list's width,
   redrawn as it changes, to split the lines: ↑↓ step over it, a click on
   it does nothing, and it's never `entry`. A separator's `label` names the
   group under it at its left, `── replica ──────`.

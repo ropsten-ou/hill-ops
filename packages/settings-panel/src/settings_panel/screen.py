@@ -150,7 +150,9 @@ class SettingsScreen(ModalScreen[None]):
     `compose_under()`, and keys of its own with `panel_keys()`. While one of
     its widgets has the focus, such as an input, the keys that act on the
     tiles are that widget's. `beside(columns)` puts those widgets beside the
-    settings instead, on the right, with a border between that you can drag.
+    settings instead, on the right, with a border between that you can drag;
+    there the description of the selected setting or line goes atop them,
+    up to half their height, where under the settings it has three rows.
     """
 
     DEFAULT_CSS = """
@@ -183,6 +185,9 @@ class SettingsScreen(ModalScreen[None]):
     SettingsScreen .row.-separator { padding: 0; }
     SettingsScreen Item.-selected { background: $accent 50%; }
     SettingsScreen #help { height: auto; max-height: 3; padding: 0 1; }
+    SettingsScreen #aside { display: none; height: auto; max-height: 50%; padding: 0 1; }
+    SettingsScreen.-beside #aside { display: block; dock: top; }
+    SettingsScreen.-beside #help { display: none; }
     """
 
     HOLD_SECONDS = 3.0
@@ -307,6 +312,10 @@ class SettingsScreen(ModalScreen[None]):
                 yield Vertical(id="panel")
                 yield _Divider(id="divider")
                 with Vertical(id="side"):
+                    # Beside the settings, their description shows here,
+                    # docked on the top row of what's beside them, which
+                    # stays at the bottom, with the room it needs.
+                    yield Static(id="aside")
                     yield from self.compose_under()
             yield Keyline(*TILES_KEYS, id="settings-keys", classes="-active")
 
@@ -519,20 +528,31 @@ class SettingsScreen(ModalScreen[None]):
         Listing: the selected line's help, or what the lines are."""
         if isinstance(self.group, Listing):
             entry = self.entry
-            text = Text(entry.help if entry is not None and entry.help else "")
+            help = entry.help if entry is not None else ""
+            text = help.copy() if isinstance(help, Text) else Text(help or "")
             if not text:
                 text.append(self.group.where, style="dim")
-            if note:
-                text.append(f"  {note}", style="bold red" if error else "dim")
-            self.query_one("#help", Static).update(text)
+            self._describe(text, Text(note, style="bold red" if error else "dim") if note else None)
             return
         setting = self.setting
-        text = Text(f"{setting.help}  " if setting.help else "")
         if error:
-            text.append(note or "", style="bold red")
+            said = Text(note or "", style="bold red")
         else:
-            text.append(note or f"{self.group.where} · default {setting.show(setting.default)}", style="dim")
-        self.query_one("#help", Static).update(text)
+            said = Text(note or f"{self.group.where} · default {setting.show(setting.default)}", style="dim")
+        self._describe(Text(setting.help or ""), said)
+
+    def _describe(self, text: Text, note: Text | None = None) -> None:
+        # Both places hold it; the layout shows one (`-beside`), so a resize
+        # moves it with no redraw. Beside, each part of the text (a line break
+        # between them) starts a row and the note has a row of its own; under,
+        # in three rows, the parts run on and the note follows two spaces.
+        parts = [part for part in (text, note) if part is not None and part.plain]
+        under = Text("  ").join(Text(" ").join(part.split("\n")) for part in parts)
+        beside = Text("\n").join(parts)
+        for place in self.query("#help"):
+            place.update(under)
+        for place in self.query("#aside"):
+            place.update(beside)
 
     def item_clicked(self, index: int, id: str | None = None) -> None:
         """A click on row or tile `index`; in a Listing, on the line with

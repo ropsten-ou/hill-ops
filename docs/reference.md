@@ -24,7 +24,7 @@ hill-ops · applies right away.
 - **Group tabs** (`hill.tabs`): Show the group tabs above the settings, or below them. Choices: `top`, `bottom`. Default: `top`.
 - **Clock** (`hill.clock`): The time at the strip's right end: in the locale's format, 12-hour, 24-hour, or off. On a narrow strip it goes before the app's keys do. Choices: `locale`, `12-hour`, `24-hour`, `off`. Default: `locale`.
 - **Event log** (`hill.events`): Keep a month of commands, settings and help you use, for Claude; never your text. Choices: `false` (off), `true` (on). Default: `true`.
-- **Claude's tips** (`hill.claude_tips`): When Claude offers tips: always in the panel, and once a session on the strip's line; only when asked; or never. Questions work either way. Choices: `once a session` (always), `on Alt-c` (only when asked), `off`. Default: `once a session`.
+- **Claude's tips** (`hill.claude_tips`): When Claude offers tips: always in the panel, and once a session on the strip's line; only when asked; or never. Questions work either way. Choices: `once a session` (always), `on Alt-c` (only when asked), `off`. Default: `on Alt-c`.
 - **Claude's model** (`hill.claude_model`): The model for Claude in the strip: sonnet, the faster haiku, or opus. Choices: `sonnet`, `haiku`, `opus`. Default: `sonnet`.
 
 ## Commands

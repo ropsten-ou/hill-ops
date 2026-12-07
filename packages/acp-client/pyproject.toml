@@ -1,6 +1,6 @@
 [project]
 name = "acp-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "Talk to an ACP agent, such as Claude's claude-agent-acp, from asyncio"
 requires-python = ">=3.11"
 dependencies = []

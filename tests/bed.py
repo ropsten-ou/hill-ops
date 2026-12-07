@@ -6,8 +6,8 @@ from the panes and files.
 stand-in app. The `bed` fixture runs palace from hill's checkout beside
 this one (`../hill`, skipped when it isn't there) inside this checkout's
 hill-ops, on a fixture `~/projects` under a temp HOME: two git repos with
-work items and local bare origins, and the real `new-item` and `sync`
-copied from the folder this checkout is in. The strip's Claude is the
+work items and local bare origins, and the real `new-item`, `sync` and
+`integrate` copied from the folder this checkout is in. The strip's Claude is the
 stand-in agent (tests/fake_agent.py), and palace's sessions run the
 stand-in for the `claude` command line (tests/fake_claude.py), which logs
 what it gets to `claude_log()` (work/052). Nothing reaches the network,
@@ -18,12 +18,17 @@ Scenarios are marked `bed` (`pytest -m bed`). Run them serially, after
 several processes. BED_HILL_OPS=<a src folder> runs another hill-ops
 under the same palace, and BED_HILL=<a src folder> another palace under the
 same hill-ops (PYTHONPATH beats hill's editable install), to show a
-scenario red on code from before a fix.
+scenario red on code from before a fix; the packages in that checkout's
+`packages/` come with it, such as settings-panel (hill work/182).
 
 `look(name)` saves the whole window as ANSI text, for what only eyes judge
 (work/053): palace previews a `.ans` file as the screen it holds. It writes
 beside the temp HOME, or in the folder BED_LOOKS names, an item's
-`work/NNN/` when its live check is the look.
+`work/NNN/` when its live check is the look. A red run, BED_HILL or
+BED_HILL_OPS naming another folder than this checkout's own, saves it as
+`<name>-before.ans`, beside the green run's `<name>.ans`, so the look is
+judged beside the one it replaces (work/059). A scenario takes its look before
+the asserts its red run fails, or that run saves none.
 
 A `check:` that runs a scenario sets BED_REQUIRED=1, so a missing
 prerequisite fails: a skip exits 0, and ./checks would read it as a pass.
@@ -51,6 +56,15 @@ HILL_OPS = HERE.parent
 HILL = HILL_OPS.parent / "hill"  # palace's checkout, next to this one
 HILL_PYTHON = HILL / ".venv" / "bin" / "python"
 DESK = HILL_OPS.parent  # ~/projects, where new-item and sync are
+_OTHERS = (("hill_ops", "BED_HILL_OPS", HILL_OPS / "src"), ("hill", "BED_HILL", HILL / "src"))
+"""Each module the bed's palace imports, the knob that points it at other code, and this checkout's own."""
+
+
+def _before():
+    """Whether this run is on older code, a knob naming another folder than this
+    checkout's own src: a red run, whose look is the one before (work/059)."""
+    return any(os.environ.get(knob) and Path(os.environ[knob]).resolve() != own.resolve()
+               for _, knob, own in _OTHERS)
 
 
 class Terminal:
@@ -172,7 +186,8 @@ class Bed:
             GIT_AUTHOR_NAME="bed", GIT_AUTHOR_EMAIL="bed@example.org",
             GIT_COMMITTER_NAME="bed", GIT_COMMITTER_EMAIL="bed@example.org",
         )
-        if others := [os.environ[name] for name in ("BED_HILL", "BED_HILL_OPS") if os.environ.get(name)]:
+        if others := [str(src) for _, knob, _ in reversed(_OTHERS) if os.environ.get(knob)
+                      for src in _with_packages(Path(os.environ[knob]))]:
             self.env["PYTHONPATH"] = os.pathsep.join(others)
         self._make(root / "origins")
 
@@ -181,7 +196,7 @@ class Bed:
         hill_config.mkdir(parents=True)
         (hill_config / "settings.json").write_text('{"open_at_start": false}')  # the strip as its one row
         self.projects.mkdir()
-        for script in ("new-item", "sync"):
+        for script in ("new-item", "sync", "integrate"):
             shutil.copy2(DESK / script, self.projects / script)
         (self.projects / "Home.md").write_text("# Home\n\n- [garden](garden/README.md)\n- [orchard](orchard/README.md)\n")
         self._repo(origins, "garden", GARDEN_README, [
@@ -230,7 +245,9 @@ class Bed:
         Pane borders, the cursor and a hover's highlight are left out (spaces).
         It waits for the window to hold still: two captures alike, 0.5 s apart.
         To `$BED_LOOKS/<name>.ans` when BED_LOOKS names a folder, else beside the
-        temp HOME, so an ordinary run writes in no checkout. Returns the path."""
+        temp HOME, so an ordinary run writes in no checkout; `<name>-before.ans`
+        on a red run, on older code (BED_HILL, BED_HILL_OPS; work/059), leaving the
+        green run's alone. Returns the path."""
         from rich.cells import cell_len
 
         def capture():
@@ -256,7 +273,7 @@ class Bed:
                 col = left + max(width, shown)
             out.append(text)
         folder = Path(os.environ.get("BED_LOOKS") or self.root)
-        path = folder / f"{name}.ans"
+        path = folder / f"{name}{'-before' if _before() else ''}.ans"
         path.write_text("\n".join(out) + "\n")
         return path
 
@@ -322,19 +339,30 @@ def missing(what):
     pytest.skip(what)
 
 
+def _with_packages(src):
+    """`src`, then the src folder of each package in its checkout's `packages/`,
+    so a red run on older code takes its packages too, such as hill-ops's
+    settings-panel (hill work/182): their editable installs are this checkout's."""
+    return [src, *sorted((src.parent / "packages").glob("*/src"))]
+
+
 @pytest.fixture
 def bed(tmp_path):
     if shutil.which("tmux") is None:
         missing("needs tmux")
     if not HILL_PYTHON.exists():
         missing(f"needs palace's checkout with its venv: {HILL_PYTHON}")
-    if not all((DESK / script).is_file() for script in ("new-item", "sync")):
-        missing(f"needs new-item and sync in {DESK}")
+    if not all((DESK / script).is_file() for script in ("new-item", "sync", "integrate")):
+        missing(f"needs new-item, sync and integrate in {DESK}")
     run_dir = Path(tempfile.mkdtemp(prefix="wb", dir="/tmp"))  # socket paths must be short
     found = Bed(tmp_path, f"hill-bed-{os.getpid()}", run_dir)
-    for module, knob, default in (("hill_ops", "BED_HILL_OPS", HILL_OPS / "src"), ("hill", "BED_HILL", HILL / "src")):
+    for module, knob, default in _OTHERS:
         used = found.python(f"import {module}; print({module}.__file__)")
         wanted = Path(os.environ.get(knob) or default).resolve()
         assert Path(used).resolve().is_relative_to(wanted), f"palace's Python imports {used}, not {wanted}"
+    if os.environ.get("BED_HILL_OPS"):
+        used = found.python("import settings_panel; print(settings_panel.__file__)")
+        wanted = (Path(os.environ["BED_HILL_OPS"]).parent / "packages").resolve()
+        assert Path(used).resolve().is_relative_to(wanted), f"palace's Python imports {used}, not from {wanted}"
     yield found
     found.close()

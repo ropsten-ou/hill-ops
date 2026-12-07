@@ -10,7 +10,9 @@ Claude keeps neither, nor Claude's answer.
 
 An app's own keys and clicks come as `used`, by the name of the action in its
 code, never what it acted on; the same key pressed again and again, such as
-↓ held down, is one line with how many `times`.
+↓ held down, is one line with how many `times`, and the `ms` of its first and
+`last_ms` of its last, so the gap between two runs can be read (hill
+work/173).
 
 Each session writes a file of its own in state_home()/events, named for when
 it started; a session removes the files older than KEEP_DAYS when it starts.
@@ -81,6 +83,11 @@ SETTING = "events"
 
 def now() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _ms() -> int:
+    """Now, in milliseconds of time.monotonic(), as the trace's `ms` (TRACE)."""
+    return int(1000 * time.monotonic())
 
 
 def log_dir() -> Path:
@@ -196,6 +203,10 @@ def version_words(version: str | None) -> dict[str, str]:
     return {"version": version} if isinstance(version, str) and VERSION.fullmatch(version) else {}
 
 
+_RUN_KEYS = ("time", "event", "app", "times", "ms", "last_ms")
+"""A run's own fields, beside the use's words."""
+
+
 class EventLog:
     """A session's log, at `path` (None records nothing). Each event goes on
     a line of its own as it happens, while the log is on; a log that can't
@@ -222,13 +233,16 @@ class EventLog:
         """An app's key or click, as `used_words` keeps it, or one refused,
         `used.dropped` as `used_refused` keeps it: one more of the run going
         on, when its event and words are the same, or the first of a new one,
-        once that run is written."""
+        once that run is written. The run keeps `ms`, its first use's
+        time.monotonic() in ms, and `last_ms`, its last's (hill work/173)."""
+        ms = _ms()
         if self.run is not None and self.run["app"] == app and self.run["event"] == event and \
-                {k: v for k, v in self.run.items() if k not in ("time", "event", "app", "times")} == words:
+                {k: v for k, v in self.run.items() if k not in _RUN_KEYS} == words:
             self.run["times"] += 1
+            self.run["last_ms"] = ms
             return
         self.flush()
-        self.run = {"time": now(), "event": event, "app": app} | words | {"times": 1}
+        self.run = {"time": now(), "event": event, "app": app} | words | {"times": 1, "ms": ms, "last_ms": ms}
 
     def flush(self) -> None:
         """Write the run of uses going on, if there is one."""

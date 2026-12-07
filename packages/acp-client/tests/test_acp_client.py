@@ -199,3 +199,30 @@ def test_cancel_ends_the_turn_with_the_answer_so_far(agent_log, monkeypatch):
             await agent.stop()
 
     assert asyncio.run(go()) == ("", False)
+
+
+def stand_in_beside_its_interpreter(folder: Path) -> Path:
+    """An agent as npm installs one under nvm: a `#!/usr/bin/env fakenode`
+    script, with fakenode in its own folder and nowhere else."""
+    folder.mkdir()
+    node = folder / "fakenode"
+    node.write_text(f"#!/bin/sh\nexec {FAKE[0]} {FAKE[1]}\n")
+    agent = folder / "agent"
+    agent.write_text("#!/usr/bin/env fakenode\n")
+    for script in (node, agent):
+        script.chmod(0o755)
+    return agent
+
+
+def test_an_agent_named_by_its_path_finds_the_interpreter_beside_it(agent_log, monkeypatch, tmp_path):
+    agent = stand_in_beside_its_interpreter(tmp_path / "bin")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")  # a bare PATH: the phone's mosh, systemd
+    monkeypatch.setenv("FAKE_AGENT", "env")
+    assert ask("PATH", command=[str(agent)]) == [f"{tmp_path / 'bin'}:/usr/bin:/bin"]
+
+
+def test_an_agent_named_by_its_name_keeps_the_path(agent_log, monkeypatch, tmp_path):
+    agent = stand_in_beside_its_interpreter(tmp_path / "bin")
+    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
+    monkeypatch.setenv("FAKE_AGENT", "env")
+    assert ask("PATH", command=[agent.name]) == [f"{tmp_path / 'bin'}:/usr/bin:/bin"]  # not twice

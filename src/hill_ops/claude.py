@@ -25,10 +25,13 @@ import json
 import os
 import re
 import shlex
+import shutil
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from acp_client import AgentError
 from settings_panel import Group, Setting, StoreError
 
 from .events import PRESENCE, SNAPSHOTS, TRACE, log_dir
@@ -38,7 +41,13 @@ from .index import AppDocs
 from .work import MACHINE, PROJECT_NAME, Item, Project, can_make_projects, clean_title, open_items, projects_dir
 
 COMMAND = "claude-agent-acp"
-"""Claude's agent, found on the PATH; $HILL_CLAUDE_AGENT names another."""
+"""Claude's agent, found on the PATH, else in AGENT_PLACES; $HILL_CLAUDE_AGENT
+names another."""
+AGENT_PLACES = ("~/.local/bin", "~/.nvm/versions/node/*/bin", "/opt/homebrew/bin", "/usr/local/bin")
+"""Where npm puts the agent, looked in when the PATH lacks it, as a launch
+from a bare PATH has (the phone's mosh, systemd: work/060): npm's prefix in
+~/.local, nvm's nodes newest first, Homebrew's."""
+INSTALL = "npm install -g @agentclientprotocol/claude-agent-acp"
 NAME = "hill-ops/strip"
 """The session's name, as other Claude sessions' ListAgents shows it."""
 SESSIONS = 5
@@ -192,8 +201,35 @@ answer just "Closed."."""
 
 
 def command() -> list[str]:
-    """The agent's command line: $HILL_CLAUDE_AGENT, else claude-agent-acp."""
-    return shlex.split(os.environ.get("HILL_CLAUDE_AGENT") or COMMAND)
+    """The agent's command line: $HILL_CLAUDE_AGENT, else claude-agent-acp,
+    by its name when the PATH has it, else by its path in the first of
+    AGENT_PLACES that holds it; acp-client then puts that folder first on
+    the agent's PATH, so it finds the node beside it. Found nowhere, its
+    name, which can't start: problem() says how to get it."""
+    if own := os.environ.get("HILL_CLAUDE_AGENT"):
+        return shlex.split(own)
+    if shutil.which(COMMAND):
+        return [COMMAND]
+    for place in AGENT_PLACES:
+        folders = sorted(Path("/").glob(str(Path(place).expanduser()).lstrip("/")), key=_version, reverse=True)
+        for folder in folders:
+            if os.access(folder / COMMAND, os.X_OK) and (folder / COMMAND).is_file():
+                return [str(folder / COMMAND)]
+    return [COMMAND]
+
+
+def _version(folder: Path) -> tuple[int, ...]:
+    """An nvm node's version, from its folder (v22.23.5/bin), to put the newest first."""
+    return tuple(int(n) for n in re.findall(r"\d+", folder.parent.name)[:3])
+
+
+def problem(error: AgentError) -> str:
+    """What the strip says when Claude can't answer: the client's words,
+    or, for claude-agent-acp found nowhere, which machine lacks it and how
+    to get it. Never a path: it goes to the event log."""
+    if isinstance(error.__cause__, FileNotFoundError) and command() == [COMMAND]:
+        return f"Claude needs {COMMAND}, not found on {socket.gethostname().split('.')[0]}: {INSTALL}"
+    return str(error)
 
 
 def meta(model: str) -> dict[str, Any]:
@@ -554,7 +590,10 @@ def _overview_lines(app: str, overview: dict) -> list[str]:
         text = line.get("text")
         if isinstance(text, list):
             text = "".join(str(span[0]) for span in text if isinstance(span, list) and span)
-        help = f" ({line['help']})" if line.get("help") else ""
+        help = line.get("help")
+        if isinstance(help, list):  # spans, as a text is (hill work/185)
+            help = "".join(str(span[0]) for span in help if isinstance(span, list) and span)
+        help = f" ({' '.join(str(help).split())})" if help else ""  # its parts on one row
         lines.append(f"- id {json.dumps(str(line['id']))}: {' '.join(str(text or '').split())}{help}")
     if len(lines) == 1:
         lines.append(f"- nothing: {overview.get('empty') or 'no lines'}")

@@ -71,10 +71,11 @@ def test_an_app_runs_above_the_strip_with_settings_commands_and_questions(sessio
     tmux("send-keys", "-t", app, "open", "Enter")
     until(lambda: panes()[1][1:] == ["10", "1"], "the strip grown to a third, and focused")
     until(lambda: "Preview" in tmux("capture-pane", "-p", "-t", strip), "the settings")
-    # Beside them, 100 columns being enough, Claude: the tip line, which says Claude can't start in tests,
-    # and the line for commands and Claude.
-    until(lambda: "Claude needs" in tmux("capture-pane", "-p", "-t", strip), "the tip line")
-    assert all(line.endswith("│") for line in tmux("capture-pane", "-p", "-t", strip).splitlines()[1:4])  # the border
+    # Beside them, 100 columns being enough, Claude: the tip line, which offers a tip on Alt-c (no tip
+    # comes unasked by default, work/058), and the line for commands and Claude.
+    until(lambda: "A tip from Claude" in tmux("capture-pane", "-p", "-t", strip), "the tip line")
+    # the border; right of it, the setting's description on Claude's top rows (hill work/182)
+    assert all("│" in line for line in tmux("capture-pane", "-p", "-t", strip).splitlines()[1:4])
     assert "ask Claude, or : for fake's commands" in tmux("capture-pane", "-p", "-t", strip)
 
     tmux("send-keys", "-t", strip, "Enter")  # Preview: on -> off

@@ -56,6 +56,10 @@ await agent.stop()
 - The agent runs without `$HILL_SOCKET`, so that nothing it starts, such
   as palace or its tests, joins the hill-ops it runs in: its hello would take
   that hill-ops's panes over.
+- An agent named by its path (`/…/bin/claude-agent-acp`) runs with its own
+  folder first on PATH, so a `#!/usr/bin/env node` script finds the node
+  installed beside it, nvm's, from a PATH without it (a mosh or systemd
+  launch). One named by its name keeps the PATH as it is.
 - **AgentError** says what went wrong in the client's own words (the agent
   can't start, has stopped, needs a login, turned a request down), never
   with the agent's message, which can name a file, so an app can put it in

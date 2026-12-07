@@ -1,9 +1,13 @@
 import json
+import socket
 
+import pytest
+from acp_client import AgentError
 from settings_panel import OFF_ON, Group, JsonStore, Setting
 
+from hill_ops import claude
 from hill_ops.claude import (
-    DOCS_LENGTH, EVENTS, SESSIONS, Context, meta, parse_answer, parse_tip, question_prompt, read_docs,
+    DOCS_LENGTH, EVENTS, SESSIONS, Context, command, meta, problem, parse_answer, parse_tip, question_prompt, read_docs,
     read_sessions, shown, tip_prompt,
 )
 from hill_ops.events import log_dir
@@ -316,7 +320,7 @@ def test_claude_hears_the_apps_overview_and_again_when_it_changes(tmp_path):
     context = Context()
     overview = {"title": "Overview", "where": "work items; last scan 16:43", "focus": "zoomed on palace", "lines": [
         {"id": "palace/work/020-x.md", "text": [["● ", "red"], ["palace 020 ", "dim"], ["Commands", ""]],
-         "help": "Waits for your go."},
+         "help": [["Waits for your go.", "bold"], ["\n", ""], ["Next: ", "bold"], ["build it", ""]]},  # spans (hill work/185)
         {"text": "no id, not a line"},
         {"id": "rule", "separator": True},
     ]}
@@ -324,7 +328,7 @@ def test_claude_hears_the_apps_overview_and_again_when_it_changes(tmp_path):
     news = "\n".join(context.news(peer, [], current, fresh=True))
     assert "palace's Overview, the panel's first tab, as it is now (work items; last scan 16:43):" in news
     assert "Their focus: zoomed on palace" in news
-    assert '- id "palace/work/020-x.md": ● palace 020 Commands (Waits for your go.)' in news
+    assert '- id "palace/work/020-x.md": ● palace 020 Commands (Waits for your go. Next: build it)' in news  # one row
     assert "no id" not in news and "rule" not in news
     assert context.news(peer, [], current, fresh=False) == []
     peer.overview = {"lines": [], "empty": "Nothing waits."}
@@ -447,3 +451,58 @@ def test_claude_hears_it_can_make_projects_and_which_folders_arent_ones_yet(tmp_
     made = Project("toy", folder, tmp_path / "toy", brief=True)
     again = context.news(peer, [], None, False, [], [made])  # it became one: Claude hears its items
     assert "Open work items of toy, which you can file in, as they are now:" in "\n".join(again)
+
+
+def installed(folder, name="claude-agent-acp"):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text("#!/bin/sh\n")
+    (folder / name).chmod(0o755)
+    return str(folder / name)
+
+
+@pytest.fixture
+def bare(tmp_path, monkeypatch):
+    """A launch from a bare PATH, as the phone's mosh is, under a home of
+    the test's; no $HILL_CLAUDE_AGENT, and none of the fixed places."""
+    monkeypatch.delenv("HILL_CLAUDE_AGENT")
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(claude, "AGENT_PLACES", tuple(p for p in claude.AGENT_PLACES if p.startswith("~")))
+    return tmp_path / "home"
+
+
+def test_the_agent_on_the_path_is_run_by_its_name(bare, monkeypatch, tmp_path):
+    installed(bare / ".local" / "bin")
+    monkeypatch.setenv("PATH", f"{installed(tmp_path / 'bin') and tmp_path / 'bin'}:/usr/bin:/bin")
+    assert command() == ["claude-agent-acp"]
+
+
+def test_from_a_bare_path_the_agent_is_found_where_npm_put_it(bare):
+    agent = installed(bare / ".local" / "bin")
+    assert command() == [agent]
+
+
+def test_from_a_bare_path_the_agent_is_found_in_the_newest_node_of_nvm(bare):
+    installed(bare / ".nvm" / "versions" / "node" / "v9.11.2" / "bin")
+    newest = installed(bare / ".nvm" / "versions" / "node" / "v22.23.5" / "bin")
+    installed(bare / ".nvm" / "versions" / "node" / "v23.0.0" / "bin", "node")  # a node without the agent
+    assert command() == [newest]
+
+
+def test_an_agent_found_nowhere_is_named_and_says_how_to_get_it(bare, monkeypatch):
+    installed(bare / ".local" / "bin", "claude-agent-acp-old")  # a longer name is not it
+    assert command() == ["claude-agent-acp"]
+    monkeypatch.setattr(socket, "gethostname", lambda: "homebox.local")
+    error = AgentError("Claude needs claude-agent-acp, which can't start")
+    error.__cause__ = FileNotFoundError(2, "No such file", "claude-agent-acp")
+    assert problem(error) == "Claude needs claude-agent-acp, not found on homebox: npm install -g @agentclientprotocol/claude-agent-acp"
+
+
+def test_other_problems_keep_the_clients_words(bare, monkeypatch):
+    stopped = AgentError("Claude's agent stopped")
+    assert problem(stopped) == "Claude's agent stopped"
+    monkeypatch.setenv("HILL_CLAUDE_AGENT", "no-such-agent-here")  # one of your own: its name is yours to check
+    error = AgentError("Claude needs no-such-agent-here, which can't start")
+    error.__cause__ = FileNotFoundError(2, "No such file", "no-such-agent-here")
+    assert problem(error) == "Claude needs no-such-agent-here, which can't start"
+    assert command() == ["no-such-agent-here"]

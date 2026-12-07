@@ -109,10 +109,13 @@ you there.
   says it filed something: nothing is filed until you take its offer.
 - **Tips** come from what you do: a key for something you reach by
   clicking, a setting that suits what you keep changing, help on something
-  you look up again and again, a layout that suits the window's new size. The panel's tip line always has one: Claude
-  serves it when the panel first opens, and it stays until you ask for
-  another, with a click on it or Alt-c, about the setting selected. Claude
-  also offers one a session on its own, two minutes after the app starts,
+  you look up again and again, a layout that suits the window's new size.
+  By default a tip comes only when asked: Alt-c, or a click on the panel's
+  tip line, about the setting selected, and it stays until you ask for
+  another (work/058: 2 of 143 tips offered unasked, over a month on both
+  machines, were taken). With Hill → Claude's tips at *always*, Claude
+  serves one when the panel first opens, and offers one a session on its
+  own, two minutes after the app starts,
   if there's none yet, on the strip's line, where it stays a minute and
   never takes the focus; and one about the layout after the window's
   width or height changed by a fifth or more, such as on another monitor
@@ -120,8 +123,8 @@ you there.
   setting.
 - In the strip's help, Alt-c asks for a tip about the section shown; it
   shows under it, and on the panel's tip line.
-- Hill → Claude's tips offers them always (the default), only when you
-  ask, or never; you can ask questions either way. Hill → Claude's model
+- Hill → Claude's tips offers them always, only when you ask (the
+  default), or never; you can ask questions either way. Hill → Claude's model
   picks sonnet, haiku or opus. Tips need the event log (Hill → Event log);
   questions don't, though Claude knows less without it.
 
@@ -151,6 +154,16 @@ kind (`question`, `closing` or `tip`) and your question, one JSON line each
 in `claude-replies.jsonl` in the state folder (`~/.local/state/hill`, or
 `$HILL_STATE_HOME`), which only you can read. They stay out of the event
 log, which Claude reads and which keeps no question.
+
+hill-ops finds claude-agent-acp on the PATH, else where npm puts it:
+`~/.local/bin`, nvm's nodes (`~/.nvm/versions/node/*/bin`, the newest
+first), `/opt/homebrew/bin`, `/usr/local/bin`. So Claude starts from a
+launch whose PATH has none of them, such as the phone's mosh or a
+systemd unit, and finds the node beside it, nvm's (work/060).
+`$HILL_CLAUDE_AGENT` names another command. Where it is in none of
+them, the strip says which machine lacks it and how to get it: "Claude
+needs claude-agent-acp, not found on homebox: npm install -g
+@agentclientprotocol/claude-agent-acp".
 
 ```bash
 npm install -g @agentclientprotocol/claude-agent-acp

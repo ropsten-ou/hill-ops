@@ -260,3 +260,49 @@ that line is still in the overview, and the app decides whether to ask.
 A move alone still tells the app nothing, so palace doesn't follow the
 cursor around; the line the panel opens on before any move isn't sent,
 since nobody chose it.
+
+**2026-12-01 · Claude's tips come when asked.** Hill → Claude's tips
+defaulted to *always*: a tip on the strip's line two minutes into each
+session, one served as the panel opened, one after the window changed
+size. Over a month on both machines 143 were offered and 2 taken, no kind
+twice, and each cost a call to Claude (hill-ops work/058, from hill's
+audit). The default is now *only when asked*: Alt-c or a click on the
+tip line. hill's hints already name a key when an action is taken the
+long way, which is what most of the unasked tips offered. *Always* stays
+a choice; a tip offered on a signal that one was wanted was weighed and
+left, as it would copy hill's signal rules into hill-ops.
+
+**2026-12-03 · Beside the settings, the description goes atop Claude's
+side.** palace's Overview lines carry a help that says what the line is
+and the item's next step, and the panel gave it three rows under the
+lines: of the 77 open items across the projects on 2026-12-03, the help
+of 41 is longer than three rows of a 105-column half (median about 345
+characters), so it was cut. With Claude's side beside the settings (the
+usual case: the home machine's window starts 308 columns wide), the side is the
+panel's full height and mostly empty above the tip line, so the
+description goes there, docked on its top row so it stays put whether
+Claude has said anything, answered or found matches, and up to half its
+height: whole, and where the eye goes for Claude (hill work/182, Pierre: "showing the help text from the
+overview on top of hill-top claude"). It moves for every group, a
+setting's help and its *Saved.* too, not the Overview alone, so the
+description has one place in each layout and no second path to keep.
+Under the settings nothing changes: it was already the row above Claude.
+
+**2026-12-03 · hill-ops finds Claude's agent itself.** Claude in the
+strip couldn't start from the phone's mosh (four times on the home machine,
+2026-11-16): mosh-server runs `hill --new` from a bare PATH, without
+`~/.local/bin` where npm put claude-agent-acp, and on the Mac the agent
+is in nvm's bin, beside the node its `#!/usr/bin/env node` needs. hill-ops
+looks where npm puts it when the PATH lacks it, and acp-client gives an
+agent named by its path its own folder first on PATH, as hill's shim
+finds uv. The launch setting PATH instead (mosh's server command, each
+unit) or `$HILL_CLAUDE_AGENT` per machine would each be a second place to
+keep in step, with each launcher and each node upgrade; one lookup in the
+one program that needs it isn't (work/060).
+
+**2026-12-03 · A description's parts are line breaks in its text.** A
+line's help may hold line breaks: a row each beside Claude, run on under
+the lines and for Claude. It may be spans, as a line's text is, read by
+the same code, so an app can bold what to read first. Not a field per part in `overview`: the panel
+would then know what an app's lines mean (hill's DESIGN, same day; hill
+work/185).

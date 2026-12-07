@@ -235,12 +235,13 @@ class Group:
 @dataclass
 class Entry:
     """A line of a `Listing`: what it says, a string or Rich Text; what the
-    description under the list says of it; and an `id` for whoever picks it.
+    description under the list says of it, a string or Rich Text, its parts
+    a line break apart; and an `id` for whoever picks it.
     A `separator` is a rule across the list instead, never selected; its
     `label`, if any, names the group under it at the rule's left."""
 
     text: Any
-    help: str = ""
+    help: Any = ""
     id: str = ""
     separator: bool = False
     label: str = ""
