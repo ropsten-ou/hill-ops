@@ -1475,6 +1475,52 @@ def test_a_claude_found_nowhere_says_how_to_get_it(env, agent_log, monkeypatch):
     assert {"event": "problem", "text": said[1]} in [{k: e.get(k) for k in ("event", "text")} for e in events_of(log)]
 
 
+def tip_rows(panel):
+    """The tip line's rows as drawn, and its height."""
+    tip = panel.screen.query_one("#tip", Keyline)
+    return [row.rstrip() for row in tip.render().plain.split("\n")], tip.region.height
+
+
+def test_a_problem_on_the_tip_line_wraps_onto_up_to_three_rows(env, agent_log, monkeypatch):
+    """work/060's ruling: what the tip line says instead of a tip, such as a problem, shows
+    whole on the rows it needs, up to 3, the last cut with "…" beyond them; a short one stays
+    on one row, and the line to ask on stays on screen."""
+    monkeypatch.setattr(claude, "AGENT_PLACES", (str(env.root / "home" / ".local" / "bin"),))
+    monkeypatch.setattr(socket, "gethostname", lambda: "homebox")
+
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        monkeypatch.delenv("HILL_CLAUDE_AGENT")
+        monkeypatch.setenv("PATH", "/usr/bin:/bin")
+        await open_panel(demo, panel, pilot, tmux, "settings.open", group="preview")
+        await pilot.pause()
+        short = tip_rows(panel)
+        await pilot.press("alt+c")
+        await until(lambda: panel.tip_problem is not None and not panel.asking, "the problem")
+        await pilot.pause()
+        wide, wide_parts = tip_rows(panel), rows(panel)
+        await pilot.resize_terminal(40, 10)
+        await pilot.pause()
+        await pilot.pause()
+        narrow, narrow_parts = tip_rows(panel), rows(panel)
+        demo.close()
+        await task
+        return short, wide, wide_parts, narrow, narrow_parts
+
+    short, wide, parts, narrow, narrow_parts = run_panel(env, script)
+    assert short == (["  ✦  A tip from Claude: Alt-c, or a click here"], 1)
+    words = "Claude needs claude-agent-acp, not found on homebox: npm install -g @agentclientprotocol/claude-agent-acp"
+    (drawn, height) = wide
+    assert height == 2 and " ".join(row.strip() for row in drawn).removeprefix("✦ ").strip() == words
+    assert all(len(row) <= 78 for row in drawn) and drawn[1].startswith("     ")  # under the words, not the mark
+    assert parts["line"][0] + parts["line"][1] <= 10  # the line to ask on stays on screen
+    (drawn, height) = narrow
+    assert height == 3 and drawn[2].endswith("…") and all(len(row) <= 38 for row in drawn)
+    assert narrow_parts["line"][0] + narrow_parts["line"][1] <= 10
+
+
 def test_down_and_up_move_between_the_settings_and_the_line(env):
     async def script(panel, pilot, tmux):
         demo = Client(env.socket, "demo", env.profile)

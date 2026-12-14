@@ -67,7 +67,9 @@ click, scroll or the mouse is in the overview, lines that would come, go
 or move wait until you stop (3 seconds after the last key, click or
 scroll, or 15 after the mouse's last move over it), and a click picks the
 line it was pressed on. Claude's side ends with its tip line, which always has a
-tip (see Claude in the strip), and the line for search, commands and
+tip (see Claude in the strip), or says why not, such as a problem: a tip
+keeps one row, cut to fit, and what the line says instead takes the rows
+it needs, up to three, the third cut beyond them (work/060). Then the line for search, commands and
 Claude: what you type after `:` is a command, and anything else searches,
 then goes to Claude.
 Your question and Claude's answer show above the tip.

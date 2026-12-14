@@ -4,6 +4,7 @@ question from the app, the app's help, and its key tree."""
 
 from __future__ import annotations
 
+import textwrap
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -286,6 +287,41 @@ class Talk:
         return "\n".join(lines)
 
 
+TIP_ROWS = 3
+"""Rows the tip line takes at most for what it says instead of a tip, such
+as a problem; a tip itself keeps one row, with its offer (work/060)."""
+
+
+class _TipLine(Keyline):
+    """The panel's tip line: a Keyline of one row, but what it says instead
+    of a tip goes on the rows in `rows` when it needs more than one, under
+    its first words rather than the mark; a click anywhere on them is a click
+    on the mark."""
+
+    def __init__(self, **kwargs) -> None:
+        super().__init__(**kwargs)
+        self.rows: list[str] = []
+
+    def show(self, keys: list[Key], rows: list[str]) -> None:
+        self.rows = rows
+        self.styles.height = max(1, len(rows))
+        self.set_keys(*keys)
+
+    def render(self) -> Text:
+        if len(self.rows) < 2 or not self.keys:
+            return super().render()
+        key = self.keys[0]
+        text = Text(" ", no_wrap=True)
+        text.append(f" {key.key} ", self.get_component_rich_style("keyline--key"))
+        indent = " " * (1 + cell_len(f" {key.key} ") + 1)
+        label = self.get_component_rich_style("keyline--label")
+        text.append(f" {self.rows[0]}", label)
+        for row in self.rows[1:]:
+            text.append(f"\n{indent}{row}", label)
+        self._spans = [(0, self.size.width or 10_000, key)]
+        return text
+
+
 class _Mark(Static):
     """The mark before a part of what's said: left out of a selection, so
     what's copied is the words."""
@@ -395,7 +431,7 @@ class PanelScreen(SettingsScreen):
         matches = OptionList(id="matches", classes="-empty")
         matches.can_focus = False  # the line keeps the focus; ↑↓ and Tab pick
         yield matches
-        yield Keyline(id="tip")
+        yield _TipLine(id="tip")
         with Horizontal(id="line"):
             yield Static("✦", id="prompt")
             # Selected on focus, the ":" typed for you would go with the first key.
@@ -674,17 +710,26 @@ class PanelScreen(SettingsScreen):
         self.show_keys()
 
     def show_tip(self) -> None:
-        """The tip line as `talk` has it now: the tip and its offer, or what
-        the line says instead, cut to fit."""
+        """The tip line as `talk` has it now: the tip and its offer, cut to
+        fit, or what the line says instead, on up to TIP_ROWS rows."""
         if not self.query("#tip"):
             return  # not composed yet: it shows them once mounted
         width = (self.query_one("#side").size.width if self.is_beside else self.size.width) or 80
         tip, offer = self.talk.tip, self.talk.tip.offer if self.talk.tip is not None else None
         text, room = self.talk.note or (tip.text if tip is not None else ""), width - 7
-        text = text if cell_len(text) <= room else text[:max(1, room - 1)] + "…"
+        rows = []
+        if cell_len(text) > room and self.talk.note:  # such as a problem: whole, on the rows it needs
+            rows = textwrap.wrap(text, max(1, room), max_lines=TIP_ROWS, placeholder=" …", break_on_hyphens=False)
+            text = rows[0]
+        elif cell_len(text) > room:
+            text = text[:max(1, room - 1)] + "…"
         # The offer shows after the tip when there's room; Ret on the line takes it either way.
         offered = [Key("✓", offer, "take_tip")] if offer and not self.talk.note else []
-        self.query_one("#tip", Keyline).set_keys(Key("✦", text, "app.claude"), *offered)
+        tip = self.query_one("#tip", _TipLine)
+        grew = len(tip.rows) != len(rows)
+        tip.show([Key("✦", text, "app.claude"), *offered], rows)
+        if grew:
+            self.fit()
         self.show_keys()
 
     def fit(self) -> None:
@@ -696,7 +741,8 @@ class PanelScreen(SettingsScreen):
                 part.styles.max_height = None
             return
         description = next(iter(self.query("#help")), None)
-        rows = 3 + 1 + 2 + (description.outer_size.height if description is not None else 1)
+        tip = max(1, len(self.query_one("#tip", _TipLine).rows)) if self.query("#tip") else 1
+        rows = 3 + tip + 2 + (description.outer_size.height if description is not None else 1)
         for part in self.query("#talk, #matches"):
             part.styles.max_height = max(1, self.size.height - rows)
 

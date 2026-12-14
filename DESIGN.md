@@ -53,100 +53,10 @@ files, so this one stays readable whole:
   projects made through new-project, copying never takes an offer, a click
   on Claude's side gives its line the focus, every document readable whole,
   Claude in the strip reads the docs a README links.
-
-**2026-11-07 · Live checks run as scenarios on a test bed.** An item
-used to wait in `doing` until Pierre restarted palace and tried the fix
-by hand. `tests/bed.py` now starts real palace inside real hill-ops in
-a pseudo-terminal, on a fixture `~/projects` under a temp HOME, sends
-keys and reads panes and files back. The fixture uses git repos with
-local bare origins and the real `new-item` and `sync`, so filing runs
-the path it runs for real, with no network and no real configs. The
-strip's Claude is the stand-in agent, because what's being tested is
-hill-ops and not Claude's answers. A passing scenario counts as an
-item's live check once the running palace has restarted since the fix
-(desk item 142). Anything that goes through the terminal emulator,
-tmux config or clipboard is still checked by hand (work item 043).
-
-**2026-11-07 · Claude's raw replies are kept, and a dropped offer says
-why.** Work offers from the strip stopped filing on 2026-11-05 with
-nothing to show why: Ret read "ask", the strip's agent keeps no session,
-and the event log keeps no question. hill-ops now keeps Claude's last 50
-raw replies, with your question, in a private file in the state folder,
-apart from the event log, which Claude reads. An offer it can't take says
-why under the answer and logs `offer.dropped` with its kind. And up to
-two lines may follow the JSON object: the prompt asks Claude to say what
-Ret does, and a line saying it after the object lost the offer, the
-likely cause, still to be seen in a kept reply (work item 042).
-
-**2026-11-12 · The focus leaves a trace in the event log.** The focus
-jumped from Claude's pane after a selection in palace, and nothing said
-what moved it: the event log had no focus events. Now each move is a
-line: `focus` when tmux reports a new active pane (in the control mode
-the strip already follows, rather than a tmux hook that would start a
-process per move), `focus.select` for the strip's own moves, with why,
-`focus.hidden` when the layout hides the pane that has it, and
-`focus.take` for each program's `take_focus()`, written by hill-client
-itself to the log the strip names in `@hill-events` while the log is on.
-Each carries milliseconds on the clock tmux's `@hill-mouse-at` uses,
-since `time` is in seconds and the moves come within a second. The trace
-stays, so the next jump can be read without new code; Claude in the strip
-doesn't read it, to keep its 400 events for what you did (hill work/125).
-
-**2026-11-12 · The strip's own moves of the focus count as moves.** The
-trace showed the preview, 0.7 s behind, take the focus back from the
-panel with a move made 12 ms before the panel took it: the panel's
-select-pane left `@hill-mouse-at` at the last mouse move, so the late
-move looked newer. Every select-pane the strip or the layout makes now
-sets `@hill-mouse-at` to now in the same tmux call; the panel's own
-hover takes the focus as hill-client's take_focus() does, only if no
-newer move took it, stamped with the move's own time, since the strip
-lags while it arranges panes. A click and an app's own select-pane still
-don't stamp; tmux's click binding has no clock in ms (hill work/125).
-
-**2026-11-15 · One pane at a time below a width, with tabs in the strip.**
-On a phone held upright, 45-60 columns, three columns leave the app about
-12. Below Layout → One pane below, one pane shows at the full width and
-tabs move between them. The tabs are hints at the start of the strip's
-line, not tmux's status line (off in hill-ops): the strip already stays
-under whatever shows and follows the focus, and it can sit in only one
-window. The tab shown takes the app's place by a swap, so the app's pane
-stays the anchor the side-by-side layout joins to, and the strip is never
-alone in the window. The tabs take taps and the app's own keys
-(`tab.select`), not keys of the strip's: its line never has the focus.
-Chosen over a browser app, since tmux runs on Termux, where an extra-keys
-row gives Esc, Alt and Ctrl (Pierre, hill work/127; work/047).
-
-**2026-11-15 · No panel at start one pane at a time.** Hill → Open at start
-opened the panel over the strip's line as hill-ops started, and one pane at
-a time it takes all but the app's few rows: on a phone the tabs were hidden
-until Esc. It no longer opens at start there; the Overview's tab opens it
-(Pierre, work/047). Tab and Shift-Tab to step between the tabs, built
-too, were left out: at one row a click on the strip never selects it
-(tmux.conf's MouseDown1Pane), so the line never has the focus to take
-them; keys for the tabs are the app's own, through `tab.select`.
-
-**2026-11-15 · The app never runs without its strip.** Termux started
-hill-ops at 129x2, tmux refused to split off the strip in two rows, and
-palace ran alone, with no keys, panel or tabs. The detached session now
-starts at 20x10 at least, which attaching resizes to the terminal anyway,
-and a strip tmux won't make stops hill-ops with tmux's reason rather than
-leaving the app on its own: without the strip nothing in hill-ops works,
-and the app alone looks as though it does (work/049).
-
-**2026-11-16 · One pane at a time, the panel takes the lower half.** It took
-all but the app's few rows, so the Overview read as a page of its own and
-picking from it meant switching between the two. On the phone Pierre asked
-for the lower half, the app keeping the top, to switch less; at least 9
-rows still, as side by side (work/047).
-
-**2026-11-16 · ssh from the phone, not mosh.** Over mosh no tap reached
-hill-ops from Termux: mosh 1.4 sends only the last mouse mode tmux asked
-for, any-motion (1003), and Termux takes only 1000 and 1002. Asking for
-less than 1003 under mosh would take hover from every pane, and writing
-1002 to the client behind tmux's back is fragile; ssh works and needs
-nothing built. The root is Termux's, which could treat 1003 as 1002,
-worth taking upstream if mosh's roaming comes to matter (Pierre,
-work/050).
+- [2026-11-07 to 2026-11-16](docs/decisions-2026-11-07-to-11-16.md): live
+  checks as bed scenarios, Claude's raw replies kept, the focus in the event
+  log, one pane at a time with tabs below a width, the app never without its
+  strip, ssh from the phone rather than mosh.
 
 **2026-11-17 · The overview tab is the app's, not one connection's.** The
 tab's picks and cursor moves went to the connection that first sent the
@@ -306,3 +216,11 @@ the lines and for Claude. It may be spans, as a line's text is, read by
 the same code, so an app can bold what to read first. Not a field per part in `overview`: the panel
 would then know what an app's lines mean (hill's DESIGN, same day; hill
 work/185).
+
+**2026-12-07 · A problem on the tip line wraps, up to three rows.** The
+not-found words (106 characters) were cut at every width tried, 61, 120
+and 308 columns. Whatever the line says instead of a tip wraps, so every
+long problem gains, with no rule for this one message; shorter words
+pointing to the help would be a second place to keep in step. A tip keeps
+one row and its offer. The wrap lives in the panel's own tip line, a
+Keyline subclass, so keyline stays one row for palace (work/060).

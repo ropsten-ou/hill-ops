@@ -21,6 +21,9 @@ same hill-ops (PYTHONPATH beats hill's editable install), to show a
 scenario red on code from before a fix; the packages in that checkout's
 `packages/` come with it, such as settings-panel (hill work/182).
 
+`beside()` gives a second palace on the same fixture, HOME and state, in a
+hill-ops of its own (hill work/188).
+
 `look(name)` saves the whole window as ANSI text, for what only eyes judge
 (work/053): palace previews a `.ans` file as the screen it holds. It writes
 beside the temp HOME, or in the folder BED_LOOKS names, an item's
@@ -34,6 +37,7 @@ A `check:` that runs a scenario sets BED_REQUIRED=1, so a missing
 prerequisite fails: a skip exits 0, and ./checks would read it as a pass.
 """
 
+import copy
 import fcntl
 import json
 import os
@@ -172,6 +176,8 @@ class Bed:
         self.agent_log = root / "agent.jsonl"
         self.claude_log_path = root / "claude.jsonl"
         self.terminal = None
+        self.others = []
+        """The palaces started beside this one (beside()), closed with it."""
         self.env = {k: v for k, v in os.environ.items()
                     if k not in _DROPPED and not k.startswith(_DROPPED_PREFIXES)}
         self.env.update(
@@ -319,7 +325,20 @@ class Bed:
         self.terminal = Terminal([str(HILL_PYTHON), "-m", "hill"], self.env, cols, rows)
         return self.terminal
 
+    def beside(self):
+        """A second palace on the same fixture, HOME and state, in a hill-ops of its own: its
+        own tmux server and terminal, so its own instance while this one runs (hill work/188).
+        Closed with this one."""
+        other = copy.copy(self)
+        other.name = f"{self.name}-{len(self.others) + 2}"
+        other.env = self.env | {"HILL_TMUX_NAME": other.name}
+        other.terminal, other.others = None, []
+        self.others.append(other)
+        return other
+
     def close(self):
+        for other in self.others:
+            other.close()
         self.tmux("kill-server")
         if self.terminal is not None:
             try:

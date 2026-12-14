@@ -163,7 +163,8 @@ systemd unit, and finds the node beside it, nvm's (work/060).
 `$HILL_CLAUDE_AGENT` names another command. Where it is in none of
 them, the strip says which machine lacks it and how to get it: "Claude
 needs claude-agent-acp, not found on homebox: npm install -g
-@agentclientprotocol/claude-agent-acp".
+@agentclientprotocol/claude-agent-acp". On the panel's tip line it
+wraps onto the rows it needs, as any problem there does.
 
 ```bash
 npm install -g @agentclientprotocol/claude-agent-acp

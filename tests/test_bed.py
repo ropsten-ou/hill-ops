@@ -890,6 +890,49 @@ def test_go_all_with_a_project_ticked_gives_the_go_only_in_it(bed):
     assert bed.terminal.wait(20) == 0
 
 
+def instances_started(bed):
+    """The instance of each hill-ops start, oldest first, from the event logs."""
+    return [row["instance"] for row in sorted(of(bed, "start"), key=lambda row: row["time"])]
+
+
+def test_a_tick_in_one_palace_shows_in_one_beside_it_and_in_one_resumed_after(bed):
+    """hill work/188: two palaces at once on one machine, in two hill-ops instances, show one
+    tick set. orchard ticked in the first shows ticked in the second; garden ticked in the
+    second, after a selection there wrote its session, keeps orchard in both. The second
+    quits, the first unticks orchard, and the second, started again on its own instance,
+    shows garden alone: what 12-07's restart did, an instance that kept old ticks."""
+    bed.start()
+    app, strip = palace_up(bed)
+    other = bed.beside()
+    other.start()
+    other_app, other_strip = palace_up(other)
+    first, second = until(lambda: len(set(found := instances_started(bed))) == 2 and found, "two instances")
+
+    command(bed, app, strip, "tick orchard")
+    wait(bed, lambda: "☑ orchard/" in bed.screen(app), "orchard ticked in the first")
+    wait(other, lambda: "☑ orchard/" in other.screen(other_app), "orchard ticked in the second, beside it", timeout=10)
+
+    command(other, other_app, other_strip, "select garden 002")
+    command(other, other_app, other_strip, "tick garden")
+    for which, pane in ((other, other_app), (bed, app)):
+        wait(which, lambda: all(f"☑ {p}/" in which.screen(pane) for p in ("garden", "orchard")),
+             f"garden and orchard ticked in the {'second' if which is other else 'first'}", timeout=10)
+
+    other.tmux("send-keys", "-t", other_app, "q")
+    assert other.terminal.wait(20) == 0
+    command(bed, app, strip, "tick orchard")
+    wait(bed, lambda: "☐ orchard/" in bed.screen(app), "orchard unticked in the first")
+    other.start()
+    other_app, other_strip = palace_up(other)
+    assert instances_started(bed)[2] == second  # the second's own instance, resumed
+    wait(other, lambda: "☑ garden/" in other.screen(other_app) and "☐ orchard/" in other.screen(other_app),
+         "garden alone ticked in the second, started again", timeout=10)
+
+    for which, pane in ((other, other_app), (bed, app)):
+        which.tmux("send-keys", "-t", pane, "q")
+        assert which.terminal.wait(20) == 0
+
+
 def claude_stays_on(bed, title):
     """Claude's pane stays on `title`'s session once a go shows it: hill's
     go-pane-ended-before-start was the list's rebuild for the go highlighting
@@ -1274,6 +1317,56 @@ def test_the_overview_draws_an_unread_digests_reset_rows_first(bed):
     assert "⚡ reset PRESS the fable reset now: Fable 92%" in lines[heading + 1]
     assert "↻ reset weekly (1 held) expires 2026-12-10, in 13 d" in lines[heading + 2]
     assert "an open Decide" in lines[heading + 3]
+    bed.tmux("send-keys", "-t", app, "q")
+    assert bed.terminal.wait(20) == 0
+
+
+def test_a_replica_row_of_your_turn_marks_it_as_the_list_does(bed):
+    """hill work/189: replica's your-turn rows, a change report's and the digest's `pierre`
+    list, start with the item's glyph and end with its mark as the list draws it now: *due⏳*
+    for garden 003, *go* for orchard 001, ready, and none for garden 001, nobody's turn, though
+    both reports say all three are yours. Its look is 189's live check (manual: look)."""
+    orchard = bed.projects / "orchard" / "work"
+    item(orchard, "001-pruning.md", "ready", "Winter pruning")
+    git(orchard.parent, "commit", "-qam", "ready")
+    git(orchard.parent, "push", "-q")
+    scan = bed.projects / "scan"  # palace reads replica, and the scan's marks, only where the folder has one
+    scan.write_text("#!/bin/sh\n")
+    scan.chmod(0o755)
+    where = "mac" if sys.platform == "darwin" else socket.gethostname().split(".")[0]
+    bed.scan({
+        "garden/work/003-watering.md": {"status": "waiting", "due": True,
+                                        "turn": {"who": "pierre", "why": "its wait is over", "where": where}},
+        "orchard/work/001-pruning.md": {"status": "ready", "due": True,
+                                        "turn": {"who": "pierre", "why": "ready: waits for your go", "where": where}},
+        "garden/work/001-beds.md": {"status": "open", "due": False, "turn": {"who": "nobody", "why": "no next step"}},
+    })
+    rows = [("garden/work/003-watering.md", "the rounds are due"), ("orchard/work/001-pruning.md", "waits for your go"),
+            ("garden/work/001-beds.md", "nobody's turn by now")]
+    state = bed.home / ".local" / "state"
+    (state / "replica").mkdir(parents=True)
+    report = {"id": "r-20261207T100000Z", "at": "2026-12-07T10:00:00Z",
+              "items": [{"path": path, "who": "pierre", "why": why} for path, why in rows]}
+    digest = {"id": "r-20261207T110000Z-d", "at": "2026-12-07T11:00:00Z", "kind": "digest",
+              "scan": "2026-12-07T11:00:00Z",
+              "lines": [{"id": f"r-20261207T110000Z-d:{n}", "list": "pierre", "path": path, "where": "mac", "why": why}
+                        for n, (path, why) in enumerate(rows)]}
+    (state / "replica" / "reports.jsonl").write_text(json.dumps(report) + "\n" + json.dumps(digest) + "\n")
+    (state / "palace").mkdir(parents=True, exist_ok=True)
+    (state / "palace" / "replica.json").write_text(json.dumps({"read": "r-20261206T000000Z"}))  # both unread
+    (bed.home / ".config" / "hill" / "settings.json").write_text('{"open_at_start": true}')  # on the Overview
+    bed.start(rows=56)  # both groups whole on the panel
+    app, strip = palace_up(bed)
+    screen = until(lambda: "◇ digest" in (s := bed.screen(strip)) and "nobody's turn by now" in s and s,
+                   "replica's groups in the Overview")
+    bed.look("look-overview-turn")
+    lines = [line.split("│")[0].rstrip(" ▁▂▃▄▅▆▇█▔") for line in screen.splitlines()]  # rows, no help or scrollbar
+    for heading in ("◆ replica", "◇ digest"):
+        at = next(n for n, line in enumerate(lines) if heading in line)
+        assert lines[at + 1].rstrip().endswith("garden 003 the rounds are due due⏳"), lines[at + 1]
+        assert lines[at + 2].rstrip().endswith("orchard 001 waits for your go go"), lines[at + 2]
+        assert lines[at + 3].rstrip().endswith("garden 001 nobody's turn by now"), lines[at + 3]
+        assert "⏳ garden" not in lines[at + 1]
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
 
@@ -1795,3 +1888,33 @@ def test_on_a_phone_from_a_bare_path_claude_is_found_where_npm_put_it(bed):
     bed.tmux("send-keys", "-t", strip, "Escape")
     bed.tmux("send-keys", "-t", app, "q")
     assert bed.terminal.wait(20) == 0
+
+
+def test_on_a_phone_from_a_bare_path_a_claude_found_nowhere_says_how_to_get_it(bed):
+    """hill-ops work/060: palace launched as the phone's mosh launches it, 61 columns wide and
+    from a bare PATH, with claude-agent-acp in none of the places hill-ops looks: Alt-c's tip
+    line says which machine lacks it and the npm line that gets it, whole, on the rows it
+    needs (060's ruling: a problem on the tip line wraps, up to 3 rows); and at the desk's
+    308, beside the settings, too. Before, the line cut it on one row at both widths."""
+    import shutil
+    from bed import HILL_PYTHON
+    folders = [str(HILL_PYTHON.parent), *{str(Path(shutil.which(c)).parent) for c in ("tmux", "git")}, "/usr/bin", "/bin"]
+    if any(os.access(Path(f) / "claude-agent-acp", os.X_OK) for f in [*folders, "/opt/homebrew/bin", "/usr/local/bin"]):
+        pytest.skip("claude-agent-acp is in a folder this PATH needs, or one hill-ops always looks in")
+    bed.env.pop("HILL_CLAUDE_AGENT")
+    bed.env["PATH"] = os.pathsep.join(dict.fromkeys(folders))
+    bed.start(cols=61, rows=29)
+    app, strip = palace_up(bed)
+    bed.tmux("send-keys", "-t", app, ",")  # the settings, as the phone opened them on 2026-11-16
+    until(lambda: "A tip from Claude" in bed.screen(strip), "the panel's tip line")
+    bed.tmux("send-keys", "-t", strip, "M-c")
+    host = socket.gethostname().split(".")[0]
+    until(lambda: "not found on" in bed.screen(strip), "the problem on the tip line", timeout=30)
+    bed.look("claude-found-nowhere-61")
+    flat = " ".join(bed.screen(strip).split())
+    assert f"Claude needs claude-agent-acp, not found on {host}: npm install -g @agentclientprotocol/claude-agent-acp" in flat
+    bed.terminal.resize(308, 29)
+    until(lambda: (panes := bed.panes()) and any(w == 308 for _, _, w, _, _ in panes.values()), "the desk's width")
+    until(lambda: "@agentclientprotocol/claude-agent-acp" in bed.screen(strip), "the words, beside the settings")
+    bed.look("claude-found-nowhere-308")
+    assert "@agentclientprotocol/claude-agent-acp" in bed.screen(strip)  # whole: the side is a column of its own
