@@ -248,6 +248,9 @@ class SettingsScreen(ModalScreen[None]):
         self.held: dict[str, list[Entry]] = {}
         """The latest lines of each Listing an update holds back while it's
         held (show_entries)."""
+        self._asked: dict[str, tuple[str, Callable[[], None] | None]] = {}
+        """The line of each Listing a select_entry waits to put the cursor on
+        while you use it, by its `id`, and what to call once it's there."""
         self._hold_timer = None
 
     # -- the panel's own state, read fresh so changes apply right away --
@@ -574,8 +577,10 @@ class SettingsScreen(ModalScreen[None]):
             self._moved()
 
     def _moved(self) -> None:
-        """Tell a Listing's `on_move` the line the cursor moved to."""
+        """Tell a Listing's `on_move` the line the cursor moved to; a
+        select_entry that waits is dropped, your move being the later."""
         group = self.group
+        self._asked.pop(group.id, None)
         if isinstance(group, Listing) and group.on_move is not None and (entry := self.entry) is not None:
             group.on_move(entry)
 
@@ -681,6 +686,7 @@ class SettingsScreen(ModalScreen[None]):
         group = self.group
         if isinstance(group, Listing):
             self._touched = time.monotonic()
+            self._asked.pop(group.id, None)  # your pick is the later
             if delta > 0 and (entry := self.entry) is not None and group.on_pick is not None:
                 group.on_pick(entry)
             return
@@ -749,8 +755,7 @@ class SettingsScreen(ModalScreen[None]):
         shown = self.group is group and self.is_mounted
         if shown and _shape(entries) != _shape(group.entries) and self.holding():
             self.held[listing] = entries
-            if self._hold_timer is None:
-                self._hold_timer = self.set_interval(self.HOLD_CHECK, self._release)
+            self._watch_hold()
             return
         self._show_entries(group, entries, shown)
 
@@ -764,16 +769,30 @@ class SettingsScreen(ModalScreen[None]):
             return bool(body) and body.first().is_mouse_over
         return False
 
+    def _in_use(self) -> bool:
+        """Whether a key, click, scroll or mouse move was in the Listing
+        shown just now: a mouse only resting over it isn't use."""
+        return time.monotonic() - max(self._touched, self._moused) < self.HOLD_SECONDS
+
+    def _watch_hold(self) -> None:
+        if self._hold_timer is None:
+            self._hold_timer = self.set_interval(self.HOLD_CHECK, self._release)
+
     def _release(self) -> None:
-        """The timer while updates are held: once the hold ends, they show."""
-        if self.held and self.holding() and self.held.keys() <= {self.group.id}:
-            return
-        held, self.held = self.held, {}
-        if self._hold_timer is not None:
+        """The timer while updates are held or a select_entry waits: once
+        you've stopped, the cursor goes there, and once the hold ends, the
+        lines show."""
+        if self._asked and not self._in_use():
+            asked, self._asked = self._asked, {}
+            for listing, (id, then) in asked.items():
+                self.select_entry(listing, id, then)
+        if self.held and not (self.holding() and self.held.keys() <= {self.group.id}):
+            held, self.held = self.held, {}
+            for listing, entries in held.items():
+                self.show_entries(listing, entries)
+        if not self.held and not self._asked and self._hold_timer is not None:
             self._hold_timer.stop()
             self._hold_timer = None
-        for listing, entries in held.items():
-            self.show_entries(listing, entries)
 
     def _show_entries(self, group: Listing, entries: list[Entry], shown: bool) -> None:
         listing = group.id
@@ -842,19 +861,53 @@ class SettingsScreen(ModalScreen[None]):
             if touch:
                 self._touched = self._moused
 
-    def select_entry(self, listing: str, id: str) -> bool:
+    def on_unmount(self) -> None:
+        # The panel closed while a select_entry waited: you didn't move since,
+        # so it's where the cursor is to be when it opens again.
+        asked, self._asked = self._asked, {}
+        for _, then in asked.values():
+            if then is not None:
+                then()
+
+    def select_entry(self, listing: str, id: str, then: Callable[[], None] | None = None) -> bool:
         """Put the cursor of the Listing with the id `listing` on its line
-        with `id`, unless it's on one already, without telling `on_move`;
-        False if it has no such line."""
+        with `id`, unless it's on one already, and in view, without telling
+        `on_move`; False if it has no such line.
+
+        While you use the Listing (a key, click, scroll or mouse move in it
+        under `HOLD_SECONDS` ago) it waits until you stop, and a move or a
+        pick of yours meanwhile drops it. `then` is called once the cursor is
+        there, or the panel closes while it waits; not if it's dropped. Lines an update holds back show
+        first, the mouse only resting there or not: the line may be one of
+        them."""
         group = next((g for g in self.groups if isinstance(g, Listing) and g.id == listing), None)
         if group is None or not id:
             return False
-        lines = [i for i, e in enumerate(group.entries) if e.id == id and not e.separator]
-        if not lines:
+        if not any(e.id == id and not e.separator for e in self.held.get(listing, group.entries)):
             return False
-        if self.selected[listing] not in lines:
-            if self.group is group and len(self.items()) == len(group.entries):
-                self.select(lines[0])
-            else:
-                self.selected[listing] = lines[0]
+        shown = self.group is group and self.is_mounted
+        if shown and self._in_use():
+            self._asked[listing] = id, then
+            self._watch_hold()
+            return True
+        self._asked.pop(listing, None)
+        if (held := self.held.pop(listing, None)) is not None:
+            self._show_entries(group, held, shown)
+        lines = [i for i, e in enumerate(group.entries) if e.id == id and not e.separator]
+        at = self.selected[listing]
+        if at not in lines or listing in self.lost:
+            at = lines[0]
+        if shown and len(self.items()) == len(group.entries):
+            self.select(at)
+            self.call_after_refresh(self._show_selected, listing)  # a row just come isn't laid out yet
+        else:
+            self.selected[listing] = at
+            self.lost.discard(listing)
+        if then is not None:
+            then()
         return True
+
+    def _show_selected(self, listing: str) -> None:
+        items = self.items()
+        if self.group.id == listing and listing not in self.lost and (at := self.selected[listing]) < len(items):
+            self.query_one("#body", VerticalScroll).scroll_to_widget(items[at], animate=False)

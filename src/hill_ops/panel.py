@@ -758,6 +758,8 @@ class Panel(App):
             self.open_over(peer, params)
         elif method == "overview":
             self.set_overview(peer, params)
+        elif method == "overview.select":
+            self.overview_select(peer, str(params.get("id") or ""))
         elif method == "tab.select":
             self.action_tab(str(params.get("tab") or ""))
         elif method == "tab.mark":
@@ -1319,6 +1321,18 @@ class Panel(App):
         elif (listing := overview_listing(peer, self.overview_picked, self.overview_moved)) is not None:
             at = sum(isinstance(g, Listing) and g.id.endswith(":overview") for g in panel.groups)
             panel.add_group(listing, at, show=self.untouched)
+
+    def overview_select(self, peer: Peer, id: str) -> None:
+        """The app asks for the cursor on a line of its overview, as palace
+        does once a session has ended (hill work/193): an open panel goes
+        there once you aren't using it, a closed one opens there; nothing
+        for a line there isn't. Until the cursor is there, a command carries
+        the line it's on (send_command)."""
+        if id not in {entry.id for entry in overview_entries(peer.overview or {}) if not entry.separator}:
+            return
+        there = lambda: setattr(peer, "overview_selected", id)
+        if (panel := self.panel()) is None or not panel.select_entry(f"{peer.app}:overview", id, there):
+            there()
 
     def live_peer(self, peer: Peer) -> Peer | None:
         """The connection of `peer`'s app now: itself while it's on the

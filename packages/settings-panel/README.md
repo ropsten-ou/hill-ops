@@ -117,11 +117,15 @@ app.push_screen(SettingsScreen(groups, prefs, close_keys=("comma",), start="edit
   over it under `HOVER_SECONDS`, 15, since its last move there), lines that
   differ only in text show at once, and lines that come, go or move wait in
   `held`, the latest kept, checked every `HOLD_CHECK` seconds, until the
-  hold ends. `select_entry(id, line_id)`
+  hold ends. `select_entry(id, line_id, then=None)`
   puts its cursor on the first line with `line_id`, unless it's on one
-  already, without calling `on_move`, so that following something else
-  doesn't echo back to it; it gives False if there's no such line. A
-  Listing has no `setting`.
+  already, and in view, without calling `on_move`, so that following
+  something else doesn't echo back to it; it gives False if there's no such
+  line. While you use the Listing (a key, click, scroll or mouse move in it
+  under `HOLD_SECONDS` ago) it waits until you stop, and a move or a pick of
+  yours meanwhile drops it; `then` is called once the cursor is there, or
+  the panel closes while it waits; then lines held back show first, the mouse
+  resting there or not. A Listing has no `setting`.
 - **Tabs added later:** `add_group(group, index=0, show=False)` adds a tab
   to the open panel, such as a Listing whose lines came after it opened;
   the group shown stays, unless `show`.

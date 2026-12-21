@@ -712,6 +712,100 @@ def test_a_click_acts_on_the_line_it_was_pressed_on(files):
     assert seen["selected"] == "b" and seen["moved"] == ["b"]
 
 
+# -- hill work/193: select_entry, asked for while the lines are held, lost or scrolled away.
+
+
+def test_select_entry_puts_the_cursor_back_once_its_line_had_gone(files):
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.press("down")  # on b
+        app.screen.show_entries("due", [LINES[0], LINES[2]])  # b goes; its index is c's now
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["found"] = app.screen.select_entry("due", "c")
+        await pilot.pause()
+        seen["entry"] = app.screen.entry and app.screen.entry.id
+        seen["marked"] = [w.has_class("-selected") for w in app.screen.items()]
+
+    _listing(files, LINES, body)
+    assert seen == {"found": True, "entry": "c", "marked": [False, True]}
+
+
+def test_select_entry_shows_its_line_among_lines_just_come(files):
+    seen = {}
+
+    async def body(app, pilot):
+        app.screen.show_entries("due", [*MANY, Entry("the last", "", "last")])
+        app.screen.select_entry("due", "last")  # at once, its row not laid out yet
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        await pilot.pause()
+        row = next(w for w in app.screen.items() if w.has_class("-selected"))
+        seen["row"] = str(row.render())
+        seen["in view"] = row.region.height > 0 and app.screen.query_one("#body").region.contains_region(row.region)
+
+    _listing(files, MANY, body)
+    assert seen == {"row": "the last", "in view": True}
+
+
+def test_select_entry_waits_while_you_use_the_listing_then_shows_the_lines_held(files, monkeypatch):
+    monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 60.0)
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.press("down")  # on b, a key in the listing
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])
+        seen["found"] = app.screen.select_entry("due", "z")  # a line that's held back
+        await pilot.pause(SettingsScreen.HOLD_CHECK * 2)
+        seen["using"] = app.screen.entry.id, _rows(app)[0]
+        monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 0.0)  # you stopped
+        await pilot.pause(SettingsScreen.HOLD_CHECK * 3)
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["after"] = app.screen.entry.id, _rows(app)[0]
+        seen["moved"] = [e.id for e in app.moved]
+
+    _listing(files, LINES, body)
+    assert seen == {"found": True, "using": ("b", "first line"), "after": ("z", "new"), "moved": ["b"]}
+
+
+def test_a_mouse_left_over_the_listing_doesnt_keep_select_entry_waiting(files, monkeypatch):
+    # A terminal never says the mouse left, so it holds the lines for a while; not a select.
+    monkeypatch.setattr(SettingsScreen, "HOVER_SECONDS", 60.0)
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.hover("#body .row", offset=(2, 2))
+        await pilot.pause()
+        app.screen.show_entries("due", [Entry("new", "", "z"), *LINES])
+        seen["held"] = _rows(app)[0]
+        app.screen.select_entry("due", "z")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        seen["after"] = app.screen.entry.id, _rows(app)[0]
+
+    _listing(files, LINES, body)
+    assert seen == {"held": "first line", "after": ("z", "new")}
+
+
+@pytest.mark.parametrize("key, stays", [("down", "c"), ("enter", "b")])
+def test_a_move_or_a_pick_of_yours_drops_a_select_that_waits(files, monkeypatch, key, stays):
+    monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 60.0)
+    seen = {}
+
+    async def body(app, pilot):
+        await pilot.press("down")  # on b
+        app.screen.select_entry("due", "a")
+        await pilot.press(key)
+        monkeypatch.setattr(SettingsScreen, "HOLD_SECONDS", 0.0)
+        await pilot.pause(SettingsScreen.HOLD_CHECK * 3)
+        seen["entry"] = app.screen.entry.id
+
+    _listing(files, LINES, body)
+    assert seen["entry"] == stays
+
+
 def described_at(files, size, *keys):
     """Run Beside at `size`, press `keys`, and report the selected setting's
     help and each widget showing it: its id, region, and whether it is in

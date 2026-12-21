@@ -1,5 +1,10 @@
 # hill-ops
 
+Terminal apps each grow their own settings screen, key hints, help and command
+line. hill-ops takes those out of the app and gives them one place, a thin
+strip under it, and puts Claude there to answer questions about the app. It
+runs any terminal program as it is; an app that talks to it gets more.
+
 Runs a terminal app above a thin strip that holds what isn't the app's own
 work: its settings, its help, a command line, its questions, and Claude,
 which offers tips, answers what you ask and offers the app's commands and
@@ -54,7 +59,6 @@ What follows is the reference.
 ## Running it
 
 ```bash
-ln -s ~/projects/hill-ops/bin/shim ~/.local/bin/hill-ops
 hill-ops palace              # palace above the strip, in its last instance
 hill-ops -- micro notes.md   # -- when the command could be taken for one of hill-ops's
 hill-ops --resume palace     # pick which instance from a list (see Instances)
@@ -73,19 +77,11 @@ last hello after that start, so an app restarted alone counts. `-dirty` is
 dropped, since a checkout nearly always holds a work item's `session:`
 line. It prints one line and exits 0 when COMMIT is an ancestor of the
 version, 2 when not yet (or no hill-ops runs) and 3 when it can't read one,
-as `~/projects/fix-live` does, so a work item's live check reads "restarted
-onto the fix" instead of being told (work/052).
+so a script can tell whether a fix is running yet.
 
 On PyPI it's `hill-ops`, and so is its command: `hill` is palace, the
 notes screen, which runs inside it (`uv tool install hill` brings
 hill-ops along). The import is `hill_ops`.
-
-`bin/shim` runs the command its link is named after from hill-ops's own
-`.venv`, after `uv sync` has brought `.venv` in line with `uv.lock`, so a
-changed dependency is installed at the next start; a `uv tool install` copy
-doesn't update. It finds uv on PATH, else in `~/.local/bin` or
-`/opt/homebrew/bin`, so the sync runs also where PATH lacks them: over
-non-interactive ssh, in a tmux server started from it, under systemd.
 
 Inside hill-ops, `hill-ops COMMAND` just runs COMMAND, so an app can start itself
 in hill-ops without looping; so does hill-ops without a terminal or without tmux.
@@ -277,7 +273,15 @@ keyline and settings-panel came from palace, with their history.
 
 ```bash
 uv run pytest     # hill-ops and all packages
+ln -s "$PWD/bin/shim" ~/.local/bin/hill-ops   # run it from this checkout
 ```
+
+`bin/shim` runs the command its link is named after from hill-ops's own
+`.venv`, after `uv sync` has brought `.venv` in line with `uv.lock`, so a
+changed dependency is installed at the next start. It finds uv on PATH, else
+in `~/.local/bin` or `/opt/homebrew/bin`, so the sync runs also where PATH
+lacks them: over non-interactive ssh, in a tmux server started from it, under
+systemd.
 
 `HILL_CONFIG_HOME` (hill-ops's settings and profiles), `HILL_STATE_HOME` (the
 event log), `HILL_RUNTIME_DIR` (each session's socket) and `HILL_TMUX_NAME`
@@ -296,3 +300,7 @@ method of one of its classes. It checks names only. Why hill-ops is built this w
 [DESIGN.md](DESIGN.md).
 
 Work in progress is in [work items](work/README.md), one file each.
+
+## Licence
+
+MIT.

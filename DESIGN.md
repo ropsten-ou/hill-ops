@@ -224,3 +224,14 @@ long problem gains, with no rule for this one message; shorter words
 pointing to the help would be a second place to keep in step. A tip keeps
 one row and its offer. The wrap lives in the panel's own tip line, a
 Keyline subclass, so keyline stays one row for palace (work/060).
+
+**2026-12-15 · An app may ask for a line of its overview.** The cursor is
+the panel's own since 2026-11-19, and stays so: no move in the app moves it.
+But once a session ended, palace's list went to what's next and the
+Overview's cursor stayed on the line just finished, or on none, so the next
+pick was aimed by hand (Pierre: "when i exit a session in palace, the
+overview should select the first session at the top"). `overview.select` is
+back for that one use. It is a request, not a following: it waits while
+you use the overview, and your own move or pick drops it. Having the panel
+find the top line by itself was the other way; it would then know what an
+app's lines mean (hill work/193).

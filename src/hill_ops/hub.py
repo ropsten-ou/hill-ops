@@ -57,11 +57,12 @@ class Peer:
     overview_selected: str = ""
     """The id of the overview's line the panel's cursor was last on, for
     the panel to open there again, and for each command sent to the app
-    (hill work/164). The app's selection doesn't move it (work/142)."""
+    (hill work/164). The app's selection doesn't move it (work/142), but
+    the app may ask for a line, `overview.select` (hill work/193)."""
 
 
 REQUESTS = ("settings.open", "command.open", "help.open", "tree.open", "ask", "claude.open", "panes", "panes.end", "over", "overview",
-            "tab.select", "tab.mark")
+            "overview.select", "tab.select", "tab.mark")
 """What an app can ask the strip for."""
 REPORTS = ("error", "used", "setting")
 """What an app tells hill-ops for the event log alone."""

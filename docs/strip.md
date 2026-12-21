@@ -58,6 +58,10 @@ or a click on the selected line, picks it: the app hears which, and the
 panel stays open. A pick is all the app hears of a move: the cursor is
 the panel's own, moving it tells the app nothing, and the app's selection
 doesn't move it; the panel opens again where you left it (hill work/142).
+An app may ask for a line (`overview.select`), as palace does once a
+session has ended: the cursor goes there, waiting until 3 seconds after
+your last key, click, scroll or mouse move in the overview, and not at all
+if you moved or picked meanwhile (hill work/193).
 A command sent from the line or the key tree carries the line the cursor
 was last moved to, while it's still there, so the app can ask before
 acting on its own selection (`command`'s `overview`, hill work/164). An

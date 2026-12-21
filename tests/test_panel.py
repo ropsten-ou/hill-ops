@@ -273,8 +273,8 @@ def test_an_apps_overview_is_the_panels_first_tab_and_a_pick_goes_back(env):
 
 def test_the_overviews_cursor_is_its_own(env):
     """The panel's cursor and the app's selection don't follow each other
-    (work/142): a move in the Overview tells the app nothing, the app's
-    `overview.select` is no message any more, and a pick still goes."""
+    (work/142): a move in the Overview tells the app nothing, new lines leave
+    the cursor, and a pick still goes."""
     async def script(panel, pilot, tmux):
         heard = []
         demo = Client(env.socket, "demo", env.profile)
@@ -285,7 +285,6 @@ def test_the_overviews_cursor_is_its_own(env):
         lines = [{"id": "a/1.md", "text": "first"}, {"separator": True}, {"id": "b/2.md", "text": "second"},
                  {"id": "c/3.md", "text": "third"}]
         demo.send("overview", title="Overview", lines=lines)
-        demo.send("overview.select", id="b/2.md")  # an older palace's: nothing
         await until(lambda: panel.hub.active.overview is not None, "overview")
         demo.send("command.open")
         await pilot.resize_terminal(80, 10)
@@ -296,7 +295,6 @@ def test_the_overviews_cursor_is_its_own(env):
         screen.set_focus(None)
         await pilot.press("down")
         seen.append(screen.entry.id)
-        demo.send("overview.select", id="a/1.md")
         demo.send("overview", title="Overview", lines=lines)
         await pilot.pause()
         await pilot.pause()
@@ -310,6 +308,84 @@ def test_the_overviews_cursor_is_its_own(env):
     seen, heard = run_panel(env, script)
     assert seen == ["a/1.md", "b/2.md", "b/2.md"]  # the cursor goes only where you move it
     assert heard == [("pick", {"id": "b/2.md"})]
+
+
+def test_an_app_asks_for_a_line_of_its_overview(env, monkeypatch):
+    """hill work/193: `overview.select` puts the cursor on a line, in a panel
+    that opens later and in one open, and the next command carries it; a line
+    there isn't is nothing, and the app hears of none of it."""
+    monkeypatch.setattr(PanelScreen, "HOLD_SECONDS", 0.0)
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile)
+        for method in ("overview.cursor", "overview.pick", "command"):
+            demo.on(method, lambda params, method=method: heard.append((method, params)))
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        lines = [{"id": "a/1.md", "text": "first"}, {"separator": True}, {"id": "b/2.md", "text": "second"},
+                 {"id": "c/3.md", "text": "third"}]
+        demo.send("overview", title="Overview", lines=lines)
+        demo.send("overview.select", id="b/2.md")
+        demo.send("overview.select", id="no/such.md")
+        demo.send("command.open")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        screen = panel.screen
+        seen = [screen.entry.id]
+        demo.send("overview", title="Overview", lines=[lines[0], lines[3]])  # the cursor's line goes
+        demo.send("overview.select", id="c/3.md")
+        await until(lambda: screen.entry is not None and screen.entry.id == "c/3.md", "the cursor on c")
+        panel.send_command(panel.hub.active, "go")
+        await until(lambda: heard, "command")
+        demo.close()
+        await task
+        return seen, heard
+
+    seen, heard = run_panel(env, script)
+    assert seen == ["b/2.md"]
+    assert heard == [("command", {"line": "go", "overview": "c/3.md"})]
+
+
+@pytest.mark.parametrize("then, carried, opens", [
+    (None, "b/2.md", "a/1.md"),  # it waits: the cursor is on b yet; closed meanwhile, the panel opens on a
+    ("enter", "b/2.md", "b/2.md"),  # your pick dropped it
+])
+def test_a_command_carries_the_line_the_cursor_is_on_while_a_select_waits(env, then, carried, opens):
+    """hill work/193's review: palace asks no question when the line a `:go` carries is its own
+    selection, so one the cursor isn't on yet would skip it (hill work/164)."""
+    async def script(panel, pilot, tmux):
+        heard = []
+        demo = Client(env.socket, "demo", env.profile)
+        demo.on("command", heard.append)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("overview", title="Overview", lines=[{"id": "a/1.md", "text": "first"}, {"id": "b/2.md", "text": "second"}])
+        await until(lambda: panel.hub.active.overview is not None, "overview")
+        demo.send("command.open")
+        await pilot.resize_terminal(80, 10)
+        await until(lambda: isinstance(panel.screen, PanelScreen), "panel")
+        await pilot.pause()
+        screen = panel.screen
+        screen.set_focus(None)
+        await pilot.press("down")  # on b, just now
+        demo.send("overview.select", id="a/1.md")
+        await until(lambda: screen._asked, "the select waiting")
+        if then:
+            await pilot.press(then)
+        cursor = screen.entry.id
+        panel.send_command(panel.hub.active, "go")
+        await until(lambda: heard, "command")
+        screen.dismiss()
+        await until(lambda: not isinstance(panel.screen, PanelScreen), "closed")
+        await pilot.pause()
+        opens = panel.hub.active.overview_selected
+        demo.close()
+        await task
+        return cursor, heard, opens
+
+    cursor, heard, opened = run_panel(env, script)
+    assert cursor == "b/2.md" and heard == [{"line": "go", "overview": carried}] and opened == opens
 
 
 def test_a_click_in_the_overview_picks_and_a_later_overview_keeps_the_app(env):
