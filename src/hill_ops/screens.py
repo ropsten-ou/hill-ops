@@ -39,9 +39,14 @@ LINE_CSS = """
 
 class QuestionScreen(Screen[str | None]):
     """A question from the app, answered on the strip's line: Ret answers,
-    Esc cancels."""
+    Esc cancels. It is read as written, with no markup, since it holds a
+    note's own words, and cut at 70% of the line, so that what is typed
+    after it stays in sight on a narrow strip (hill work/196)."""
 
-    DEFAULT_CSS = "QuestionScreen { background: $panel; }" + LINE_CSS
+    DEFAULT_CSS = "QuestionScreen { background: $panel; }" + LINE_CSS + """
+    QuestionScreen #prompt { max-width: 70%; text-wrap: nowrap; text-overflow: ellipsis; }
+    QuestionScreen #input { width: 1fr; }
+    """
     BINDINGS = [Binding("escape", "close", priority=True)]
 
     def __init__(self, question: str, value: str = "") -> None:
@@ -51,7 +56,7 @@ class QuestionScreen(Screen[str | None]):
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="line"):
-            yield Static(self.question, id="prompt")
+            yield Static(self.question, id="prompt", markup=False)
             yield Input(self.value, id="input")
 
     def on_mount(self) -> None:

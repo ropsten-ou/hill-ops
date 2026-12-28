@@ -755,6 +755,27 @@ def test_a_question_is_answered_or_cancelled_on_the_line(env):
     assert answers == [{"id": 7, "value": "Home"}, {"id": 8, "value": None}]
 
 
+def test_a_long_question_leaves_the_line_room_to_type_and_is_read_as_written(env):
+    """hill work/196: a question holds a note's own words, so a bracket in it is no markup
+    (`[/notes]` took the strip down), and however long, what is typed after it stays in sight."""
+    async def script(panel, pilot, tmux):
+        demo = Client(env.socket, "demo", env.profile)
+        task = asyncio.create_task(demo.run())
+        await until(lambda: panel.hub.active is not None, "hello")
+        demo.send("ask", id=7, question="Answer [x] of [/notes] " + "and more " * 30, value="yes")
+        await until(lambda: type(panel.screen).__name__ == "QuestionScreen", "the question")
+        await pilot.pause()
+        prompt, line = panel.screen.query_one("#prompt"), panel.screen.query_one("Input")
+        got = str(prompt.render()), line.region.x, line.region.width, panel.size.width
+        demo.close()
+        await task
+        return got
+
+    said, x, width, cols = run_panel(env, script)
+    assert said.startswith("Answer [x] of [/notes] and more")
+    assert x + width <= cols and width >= cols // 4
+
+
 def test_help_opens_on_the_section_asked_for(env):
     async def script(panel, pilot, tmux):
         demo = Client(env.socket, "demo", env.profile)

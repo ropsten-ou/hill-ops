@@ -202,8 +202,10 @@ class Bed:
         hill_config.mkdir(parents=True)
         (hill_config / "settings.json").write_text('{"open_at_start": false}')  # the strip as its one row
         self.projects.mkdir()
-        for script in ("new-item", "sync", "integrate"):
+        for script in ("sync", "integrate"):
             shutil.copy2(DESK / script, self.projects / script)
+        # a link: new-item finds its code beside itself, and files in the folder it's called in
+        (self.projects / "new-item").symlink_to(DESK / "new-item")
         (self.projects / "Home.md").write_text("# Home\n\n- [garden](garden/README.md)\n- [orchard](orchard/README.md)\n")
         self._repo(origins, "garden", GARDEN_README, [
             ("001-beds.md", "open", "Raised beds"), ("002-compost.md", "doing", "Compost bins"),
